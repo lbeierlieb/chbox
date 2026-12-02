@@ -19,8 +19,9 @@ let
       skipDangerousModePermissionPrompt = true;
     }
   );
-  # What Claude should know about this VM, as its user-level instructions.
-  claudeMd = pkgs.writeText "CLAUDE.md" ''
+  # What the agents should know about this VM, as their user-level
+  # instructions (CLAUDE.md for Claude, AGENTS.md for Codex and opencode).
+  sandboxNote = pkgs.writeText "chbox.md" ''
     # Running in chbox
 
     You run in a chbox VM, sandboxed from the host.
@@ -112,9 +113,13 @@ in
     device = "state";
     fsType = "virtiofs";
   };
-  environment.variables.CLAUDE_CONFIG_DIR = "/var/lib/chbox/claude";
+  # opencode has no such variable: the login links its directories there.
+  environment.variables = {
+    CLAUDE_CONFIG_DIR = "/var/lib/chbox/claude";
+    CODEX_HOME = "/var/lib/chbox/codex";
+  };
 
-  # Per-launch data from run.sh: claude-token, git-name, git-email,
+  # Per-launch data from run.sh: agent, claude-token, git-name, git-email,
   # repo-path and the port forwards.
   fileSystems."/run/chbox" = {
     device = "chbox";
@@ -194,18 +199,22 @@ in
   environment.systemPackages = [
     pkgs.git
     pkgs.claude-code
+    pkgs.codex
+    pkgs.opencode
   ];
-  # The store is read-only and the VM throwaway: updating in place can't work.
+  # The store is read-only: updating in place can't work.
   environment.variables.DISABLE_AUTOUPDATER = "1";
+  environment.variables.OPENCODE_DISABLE_AUTOUPDATE = "1";
 
   programs.tmux = {
     enable = true;
     terminal = "tmux-256color";
     extraConfig = "set -g focus-events on"; # Claude Code asks for it
   };
-  # On the console login: pick up the per-launch data, skip Claude's first-run
-  # prompts, and start tmux with Claude in the first pane (a shell once Claude
-  # exits). Leaving tmux ends the login; getty logs in again. `sudo poweroff`
+  # On the console login: pick up the per-launch data, skip the agents'
+  # first-run prompts, and start tmux with the chosen agent in the first pane
+  # (a shell once it exits). It runs without permission prompts: the VM is the
+  # sandbox. Leaving tmux ends the login; getty logs in again. `sudo poweroff`
   # exits the VM.
   programs.bash.loginShellInit = ''
     if [ -z "''${TMUX-}" ] && [ "$(tty)" = /dev/hvc0 ]; then
@@ -230,9 +239,19 @@ in
       merge "$CLAUDE_CONFIG_DIR/.claude.json" ${claudeJson} \
         '.projects[$repo].hasTrustDialogAccepted = true' --arg repo "$repo"
       merge "$CLAUDE_CONFIG_DIR/settings.json" ${claudeSettings} .
-      install -m 600 ${claudeMd} "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-      exec tmux new-session -A -s main -c "$repo" \
-        "claude --dangerously-skip-permissions; exec bash"
+      install -m 600 ${sandboxNote} "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+      install -m 600 ${sandboxNote} "$CODEX_HOME/AGENTS.md"
+      mkdir -p ~/.config ~/.local/share ~/.local/state
+      ln -sfn /var/lib/chbox/opencode/config ~/.config/opencode
+      ln -sfn /var/lib/chbox/opencode/share ~/.local/share/opencode
+      ln -sfn /var/lib/chbox/opencode/state ~/.local/state/opencode
+      install -m 600 ${sandboxNote} ~/.config/opencode/AGENTS.md
+      case $(< /run/chbox/agent) in
+        codex) agent="codex --dangerously-bypass-approvals-and-sandbox" ;;
+        opencode) agent="opencode --auto" ;;
+        *) agent="claude --dangerously-skip-permissions" ;;
+      esac
+      exec tmux new-session -A -s main -c "$repo" "$agent; exec bash"
     fi
   '';
 

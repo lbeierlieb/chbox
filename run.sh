@@ -379,8 +379,9 @@ if [ -z "$token" ] && [ -r "$tokenfile" ]; then
   fi
   token=$(< "$tokenfile")
 fi
-# First run: create a long-lived token on the host and keep it for next time.
-if [ -z "$token" ] && [ -t 0 ] && [ -z "$dry" ]; then
+# First run with Claude: create a long-lived token on the host and keep it
+# for next time.
+if [ -z "$token" ] && [ "${cfg[AGENT]}" = claude ] && [ -t 0 ] && [ -z "$dry" ]; then
   # Ask first: setup-token's login screen is hard to back out of.
   read -rp "chbox: no Claude token yet. Create one now with 'claude setup-token'? [Y/n] " answer
   if [[ ! $answer =~ ^[Nn] ]] && claude setup-token; then
@@ -395,14 +396,16 @@ if [ -z "$token" ] && [ -t 0 ] && [ -z "$dry" ]; then
 fi
 if [ -n "$token" ]; then
   (umask 077; printf '%s\n' "$token" > "$rundir/guest/claude-token")
-else
-  echo "chbox: no Claude token, Claude will ask you to log in in the VM. To skip" >&2
-  echo "       that, save a 'claude setup-token' token to $tokenfile" >&2
+elif [ "${cfg[AGENT]}" = claude ]; then
+  echo "chbox: no Claude token, Claude will ask you to log in in the VM (once per" >&2
+  echo "       directory). To skip that, save a 'claude setup-token' token to" >&2
+  echo "       $tokenfile" >&2
   echo "       (or export CLAUDE_CODE_OAUTH_TOKEN)." >&2
 fi
 git config --get user.name > "$rundir/guest/git-name" || true
 git config --get user.email > "$rundir/guest/git-email" || true
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
+printf '%s\n' "${cfg[AGENT]}" > "$rundir/guest/agent"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.
 for f in "${forward_to_vm[@]}"; do
