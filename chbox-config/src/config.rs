@@ -22,6 +22,8 @@ pub enum Kind {
     Forwards(Dir),
     /// A comma-separated list of host PCI addresses, see `pci`.
     Devices,
+    /// "on" or "off".
+    Switch,
 }
 
 /// Which way port forwards go.
@@ -47,6 +49,7 @@ impl Kind {
             }
             Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
             Kind::Devices => pci::parse_addrs(v).is_ok(),
+            Kind::Switch => matches!(v, "on" | "off"),
         }
     }
 }
@@ -180,6 +183,15 @@ pub const SETTINGS: &[Setting] = &[
         help: "guest RAM, e.g. 8G or 512M",
         default: "8G",
         kind: Kind::Size,
+        sudo: false,
+    },
+    Setting {
+        key: "NESTED",
+        label: "Nested VMs",
+        help: "on or off: whether the VM can run VMs itself with KVM, e.g. a NixOS \
+               test's driverInteractive (builds run on the host and don't need it)",
+        default: "on",
+        kind: Kind::Switch,
         sudo: false,
     },
     Setting {
@@ -528,6 +540,10 @@ mod tests {
         assert!(Kind::Size.valid("512M"));
         for bad in ["", "G", "8", "0G", "8T", "8g", "8GB", "ä"] {
             assert!(!Kind::Size.valid(bad), "{bad:?}");
+        }
+        assert!(Kind::Switch.valid("on") && Kind::Switch.valid("off"));
+        for bad in ["", "On", "yes", "1"] {
+            assert!(!Kind::Switch.valid(bad), "{bad:?}");
         }
     }
 

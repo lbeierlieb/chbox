@@ -611,6 +611,21 @@ impl App {
                     ));
                 } else if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
                     self.open_sub(s);
+                } else if s.kind == Kind::Switch {
+                    // Flips what the directory has; back at the inherited
+                    // value, the directory just inherits it again.
+                    let inherited = self.cfg.inherited(s.key).0;
+                    let now = self.cfg.dircfg.get(s.key).unwrap_or(&inherited);
+                    let flipped = if now == "on" { "off" } else { "on" };
+                    if flipped == inherited {
+                        self.cfg.dircfg.remove(s.key);
+                    } else {
+                        self.cfg
+                            .dircfg
+                            .insert(s.key.to_string(), flipped.to_string());
+                    }
+                    self.dirty = true;
+                    self.status = None;
                 } else {
                     self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
                     self.status = None;

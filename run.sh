@@ -55,7 +55,7 @@ NFT
     --kernel "$KERNEL" \
     --initramfs "$INITRD" \
     --cmdline "$CHBOX_CMDLINE" \
-    --cpus boot="$CHBOX_CPUS",nested=on \
+    --cpus boot="$CHBOX_CPUS",nested="$CHBOX_NESTED" \
     --memory size="$CHBOX_MEMORY",shared=on \
     --fs tag=nixstore,socket="$CHBOX_RUNDIR/sock/store.sock" tag=repo,socket="$CHBOX_RUNDIR/sock/repo.sock" \
       tag=chbox,socket="$CHBOX_RUNDIR/sock/guest.sock" \
@@ -111,7 +111,7 @@ settings=$(chbox-config resolve)
 while IFS='=' read -r key value; do
   cfg[$key]=$value
 done <<< "$settings"
-CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]}
+CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]} NESTED=${cfg[NESTED]}
 # Each is ADDR/HOSTPORT:VMPORT.
 read -ra forward_to_vm <<< "${cfg[FORWARD_TO_VM]}"
 read -ra forward_to_host <<< "${cfg[FORWARD_TO_HOST]}"
@@ -369,7 +369,9 @@ until [ -s "$rundir/relay-ready" ]; do
   sleep 0.02
 done
 
-echo "chbox: booting VM ($CPUS CPUs, $MEMORY), shut down with: sudo poweroff"
+nested=
+[ "$NESTED" = on ] || nested=", no nested VMs"
+echo "chbox: booting VM ($CPUS CPUs, $MEMORY$nested), shut down with: sudo poweroff"
 for f in "${forward_to_vm[@]}"; do
   addr=${f%%/*} ports=${f#*/}
   [ "$addr" != 127.0.0.1 ] || addr=localhost
@@ -387,7 +389,7 @@ done
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.
-CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY CHBOX_PCI_DEVICES="${pci_devices[*]}" \
+CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY CHBOX_NESTED=$NESTED CHBOX_PCI_DEVICES="${pci_devices[*]}" \
 CHBOX_RUNDIR=$rundir CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
   setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4 \
     --map-host-loopback none --dns-forward "$DNS_FWD" \
