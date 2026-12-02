@@ -38,6 +38,15 @@
       };
     in
     {
+      # `nix flake check -L`, e.g. after updating flake.lock or Cargo.lock.
+      checks.${system} = {
+        # The unit tests (the build runs them), and clippy without warnings.
+        chbox-config = chbox-config.overrideAttrs (old: {
+          nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.clippy ];
+          postCheck = "cargo clippy --offline --all-targets -- -D warnings";
+        });
+      };
+
       packages.${system} = {
         inherit chbox-config chbox-vfio;
         default = pkgs.writeShellApplication {
