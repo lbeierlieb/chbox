@@ -111,6 +111,27 @@ in
       wait
     '';
   };
+  # Forwards to the host (FORWARD_TO_HOST), the other way round: listen on
+  # 127.0.0.1:VMPORT, connect to the host (vsock CID 2) on 65536 + HOSTPORT,
+  # where chbox-relay connects to the host's 127.0.0.1:HOSTPORT.
+  systemd.services.chbox-forward-to-host = {
+    wantedBy = [ "multi-user.target" ];
+    requires = [ "run-chbox.mount" ];
+    after = [ "run-chbox.mount" ];
+    path = [ pkgs.socat ];
+    serviceConfig = {
+      User = "dev";
+      # VM ports below 1024 too.
+      AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+    };
+    script = ''
+      while read -r vm_port host_port; do
+        socat TCP-LISTEN:"$vm_port",bind=127.0.0.1,fork,reuseaddr \
+          VSOCK-CONNECT:2:$((65536 + host_port)) &
+      done < /run/chbox/forward-to-host
+      wait
+    '';
+  };
 
   users.mutableUsers = false;
   users.allowNoPasswordLogin = true; # autologin only

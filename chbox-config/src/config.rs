@@ -17,7 +17,17 @@ pub enum Kind {
     /// A positive integer with a K, M or G suffix.
     Size,
     /// A comma-separated list of port forwards, see `Forward`.
-    Forwards,
+    Forwards(Dir),
+}
+
+/// Which way port forwards go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// The host listens (on ADDR:HOST) and connects to the VM's port.
+    ToVm,
+    /// The VM listens (on 127.0.0.1:VM) and connects to the host's
+    /// 127.0.0.1:HOST.
+    ToHost,
 }
 
 fn count(s: &str) -> bool {
@@ -31,13 +41,15 @@ impl Kind {
             Kind::Size => {
                 matches!(v.as_bytes().last(), Some(b'K' | b'M' | b'G')) && count(&v[..v.len() - 1])
             }
-            Kind::Forwards => parse_forwards(v).is_ok(),
+            Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
         }
     }
 }
 
-/// A host port forwarded to a port in the VM: `[ADDR/]HOST[:VM]`. ADDR is
-/// where the host listens, 127.0.0.1 if left out; VM defaults to HOST.
+/// A port forward: `[ADDR/]HOST[:VM]`, the host's port first in both
+/// directions; VM defaults to HOST. ADDR is the host address, 127.0.0.1 if left
+/// out. Into the VM, it's where the host listens. Out of the VM it can only be
+/// 127.0.0.1: the VM reaches nothing else on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Forward {
     pub addr: Ipv4Addr,
@@ -53,7 +65,7 @@ fn port(s: &str) -> Result<u16, String> {
 }
 
 impl Forward {
-    pub fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str, dir: Dir) -> Result<Self, String> {
         let (addr, ports) = match s.trim().split_once('/') {
             Some((a, rest)) => {
                 let addr = a
@@ -63,6 +75,9 @@ impl Forward {
             }
             None => (Ipv4Addr::LOCALHOST, s.trim()),
         };
+        if dir == Dir::ToHost && addr != Ipv4Addr::LOCALHOST {
+            return Err("the VM can only reach ports on the host's localhost".into());
+        }
         let (host, guest) = ports.split_once(':').unwrap_or((ports, ports));
         Ok(Forward {
             addr,
@@ -89,32 +104,41 @@ impl Forward {
         format!("{}/{}:{}", self.addr, self.host, self.guest)
     }
 
-    fn clashes(&self, other: &Forward) -> bool {
-        self.host == other.host
-            && (self.addr == other.addr
-                || self.addr.is_unspecified()
-                || other.addr.is_unspecified())
+    /// Whether the two would listen on the same port.
+    fn clashes(&self, other: &Forward, dir: Dir) -> bool {
+        match dir {
+            Dir::ToVm => {
+                self.host == other.host
+                    && (self.addr == other.addr
+                        || self.addr.is_unspecified()
+                        || other.addr.is_unspecified())
+            }
+            Dir::ToHost => self.guest == other.guest,
+        }
     }
 }
 
-/// Checks that no two forwards listen on the same host port.
-pub fn check_forwards(list: &[Forward]) -> Result<(), String> {
+/// Checks that no two forwards listen on the same port.
+pub fn check_forwards(list: &[Forward], dir: Dir) -> Result<(), String> {
     for (i, f) in list.iter().enumerate() {
-        if list[..i].iter().any(|g| g.clashes(f)) {
-            return Err(format!("host port {} is forwarded twice", f.host));
+        if list[..i].iter().any(|g| g.clashes(f, dir)) {
+            return Err(match dir {
+                Dir::ToVm => format!("host port {} is forwarded twice", f.host),
+                Dir::ToHost => format!("VM port {} is forwarded twice", f.guest),
+            });
         }
     }
     Ok(())
 }
 
-pub fn parse_forwards(v: &str) -> Result<Vec<Forward>, String> {
+pub fn parse_forwards(v: &str, dir: Dir) -> Result<Vec<Forward>, String> {
     let list = v
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(Forward::parse)
+        .map(|s| Forward::parse(s, dir))
         .collect::<Result<Vec<_>, _>>()?;
-    check_forwards(&list)?;
+    check_forwards(&list, dir)?;
     Ok(list)
 }
 
@@ -167,7 +191,17 @@ pub const SETTINGS: &[Setting] = &[
         help: "host ports forwarded to ports in the VM, e.g. 8080, 8080:3000 \
                (host:VM) or 0.0.0.0/8080 (all host interfaces, not just localhost)",
         default: "",
-        kind: Kind::Forwards,
+        kind: Kind::Forwards(Dir::ToVm),
+        sudo: false,
+    },
+    Setting {
+        key: "FORWARD_TO_HOST",
+        label: "Ports VM → host",
+        help: "ports on the host's localhost the VM can reach on its own localhost, \
+               e.g. 5432, or 5432:15432 (host:VM). Services on localhost often trust \
+               every connection: only list what the VM may use",
+        default: "",
+        kind: Kind::Forwards(Dir::ToHost),
         sudo: false,
     },
 ];
@@ -180,7 +214,7 @@ impl Setting {
     /// Why `v` is not a valid value, if it isn't.
     pub fn check(&self, v: &str) -> Result<(), String> {
         match self.kind {
-            Kind::Forwards => parse_forwards(v).map(|_| ()),
+            Kind::Forwards(dir) => parse_forwards(v, dir).map(|_| ()),
             kind if kind.valid(v) => Ok(()),
             _ => Err(self.help.to_string()),
         }
@@ -189,7 +223,7 @@ impl Setting {
     /// `v` (valid) normalized: lists in the spelled-out form, space-separated.
     pub fn resolved(&self, v: &str) -> String {
         match self.kind {
-            Kind::Forwards => join_forwards(&parse_forwards(v).unwrap_or_default(), true),
+            Kind::Forwards(dir) => join_forwards(&parse_forwards(v, dir).unwrap_or_default(), true),
             _ => v.to_string(),
         }
     }
@@ -197,8 +231,10 @@ impl Setting {
     /// `v` (valid) for display.
     pub fn display(&self, v: &str) -> String {
         match self.kind {
-            Kind::Forwards if v.trim().is_empty() => "none".to_string(),
-            Kind::Forwards => join_forwards(&parse_forwards(v).unwrap_or_default(), false),
+            Kind::Forwards(_) if v.trim().is_empty() => "none".to_string(),
+            Kind::Forwards(dir) => {
+                join_forwards(&parse_forwards(v, dir).unwrap_or_default(), false)
+            }
             _ => v.to_string(),
         }
     }
@@ -377,6 +413,22 @@ impl Config {
         }
     }
 
+    /// Checks the settings that are fine alone but not together: a VM port
+    /// forwarded both ways would have the guest relay forward to itself.
+    pub fn check_combination(&self) -> Result<(), String> {
+        let list = |key, dir| parse_forwards(&self.effective(key).0, dir).unwrap_or_default();
+        let to_vm = list("FORWARD_TO_VM", Dir::ToVm);
+        for f in list("FORWARD_TO_HOST", Dir::ToHost) {
+            if to_vm.iter().any(|g| g.guest == f.guest) {
+                return Err(format!(
+                    "VM port {} is forwarded both to and from the host",
+                    f.guest
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn effective(&self, key: &str) -> (String, Source) {
         if let Some(v) = self.env.get(key) {
             (v.clone(), Source::Env(env_var(key)))
@@ -540,34 +592,43 @@ mod tests {
 
     #[test]
     fn forwards() {
-        let f = Forward::parse("8080").unwrap();
+        let f = Forward::parse("8080", Dir::ToVm).unwrap();
         assert_eq!((f.addr, f.host, f.guest), (Ipv4Addr::LOCALHOST, 8080, 8080));
-        let f = Forward::parse(" 0.0.0.0/8080:3000 ").unwrap();
+        let f = Forward::parse(" 0.0.0.0/8080:3000 ", Dir::ToVm).unwrap();
         assert_eq!(
             (f.addr, f.host, f.guest),
             (Ipv4Addr::UNSPECIFIED, 8080, 3000)
         );
         assert_eq!(f.short(), "0.0.0.0/8080:3000");
-        assert_eq!(Forward::parse("8080:8080").unwrap().short(), "8080");
         assert_eq!(
-            Forward::parse("1/2:3").unwrap_err(),
+            Forward::parse("8080:8080", Dir::ToVm).unwrap().short(),
+            "8080"
+        );
+        assert_eq!(
+            Forward::parse("1/2:3", Dir::ToVm).unwrap_err(),
             "\"1\" is not an IPv4 address"
         );
         for bad in ["", "0", "65536", "+80", "080", "80:", ":80", "80:x"] {
-            assert!(Forward::parse(bad).is_err(), "{bad:?}");
+            assert!(Forward::parse(bad, Dir::ToVm).is_err(), "{bad:?}");
         }
 
-        let list = parse_forwards("8080, 9000:3000,,0.0.0.0/5000").unwrap();
+        let list = parse_forwards("8080, 9000:3000,,0.0.0.0/5000", Dir::ToVm).unwrap();
         assert_eq!(join_forwards(&list, false), "8080, 9000:3000, 0.0.0.0/5000");
         assert_eq!(
             join_forwards(&list, true),
             "127.0.0.1/8080:8080 127.0.0.1/9000:3000 0.0.0.0/5000:5000"
         );
-        assert!(parse_forwards("").unwrap().is_empty());
-        assert!(parse_forwards("8080, 127.0.0.2/8080").is_ok());
+        assert!(parse_forwards("", Dir::ToVm).unwrap().is_empty());
+        assert!(parse_forwards("8080, 127.0.0.2/8080", Dir::ToVm).is_ok());
         let twice = "host port 8080 is forwarded twice";
-        assert_eq!(parse_forwards("8080, 8080:1").unwrap_err(), twice);
-        assert_eq!(parse_forwards("8080, 0.0.0.0/8080").unwrap_err(), twice);
+        assert_eq!(
+            parse_forwards("8080, 8080:1", Dir::ToVm).unwrap_err(),
+            twice
+        );
+        assert_eq!(
+            parse_forwards("8080, 0.0.0.0/8080", Dir::ToVm).unwrap_err(),
+            twice
+        );
 
         let s = setting("FORWARD_TO_VM").unwrap();
         assert_eq!(s.display(""), "none");
@@ -579,5 +640,44 @@ mod tests {
                 .unwrap_err()
                 .ends_with("(host port 1 is forwarded twice)")
         );
+    }
+
+    #[test]
+    fn forwards_to_host() {
+        let f = Forward::parse("5432:15432", Dir::ToHost).unwrap();
+        assert_eq!((f.host, f.guest), (5432, 15432));
+        assert!(Forward::parse("127.0.0.1/5432", Dir::ToHost).is_ok());
+        assert_eq!(
+            Forward::parse("0.0.0.0/5432", Dir::ToHost).unwrap_err(),
+            "the VM can only reach ports on the host's localhost"
+        );
+        // Unique by the port the VM listens on.
+        assert!(parse_forwards("5432, 5433:5432", Dir::ToHost).is_err());
+        assert!(parse_forwards("5432, 5432:5433", Dir::ToHost).is_ok());
+        assert_eq!(
+            setting("FORWARD_TO_HOST").unwrap().resolved("5432"),
+            "127.0.0.1/5432:5432"
+        );
+    }
+
+    #[test]
+    fn combination() {
+        let home = tmp_home("combination");
+        let dir = Path::new("/p");
+        let env = |vm: &'static str, host: &'static str| {
+            move |k: &str| match k {
+                "CHBOX_FORWARD_TO_VM" => Some(vm.to_string()),
+                "CHBOX_FORWARD_TO_HOST" => Some(host.to_string()),
+                _ => None,
+            }
+        };
+        let c = Config::load(dir, &home, env("8080:3000", "3000")).unwrap();
+        assert_eq!(
+            c.check_combination().unwrap_err(),
+            "VM port 3000 is forwarded both to and from the host"
+        );
+        let c = Config::load(dir, &home, env("8080:3000", "3000:3001")).unwrap();
+        assert!(c.check_combination().is_ok());
+        fs::remove_dir_all(home).unwrap();
     }
 }

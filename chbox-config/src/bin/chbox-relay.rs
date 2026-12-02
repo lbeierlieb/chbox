@@ -1,23 +1,32 @@
 //! Host side of chbox's port forwards over vsock.
 //!
-//! `chbox-relay to-vm VSOCK_SOCKET FORWARD...` listens on each forward's host
-//! address and port. For every connection it opens a vsock connection to the
-//! VM through cloud-hypervisor's socket (its handshake: send "CONNECT <port>\n",
-//! get "OK <port>\n"), to port VSOCK_BASE + the VM port, where the guest
-//! relays to 127.0.0.1. Prints "ready" once all ports are bound, so run.sh can
-//! fail early; after that it's silent, since it shares the terminal with the VM.
+//! `chbox-relay VSOCK_SOCKET (to-vm FORWARD | to-host FORWARD)...`
+//!
+//! to-vm: listens on the forward's host address and port. For every connection
+//! it opens a vsock connection to the VM through cloud-hypervisor's socket (its
+//! handshake: send "CONNECT <port>\n", get "OK <port>\n"), to port VSOCK_BASE +
+//! the VM port, where the guest relays to 127.0.0.1.
+//!
+//! to-host: the guest listens on its 127.0.0.1 and connects to the host (vsock
+//! CID 2) on port VSOCK_BASE + the host port, which cloud-hypervisor turns into
+//! a connection to VSOCK_SOCKET_<port>. The relay listens there and connects to
+//! the host's 127.0.0.1 and port, nothing else.
+//!
+//! Prints "ready" once everything listens, so run.sh can fail early; after
+//! that it's silent, since it shares the terminal with the VM.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 
-use chbox_config::config::Forward;
+use chbox_config::config::{Dir, Forward};
 
-/// Guest vsock ports for forwards are this plus the VM port: above 1023, so the
-/// guest side needs no privileges, and clear of anything else using vsock.
+/// The vsock ports for forwards are this plus the port they lead to: above
+/// 1023, so the guest side needs no privileges, and clear of anything else
+/// using vsock.
 const VSOCK_BASE: u32 = 1 << 16;
 
 trait Stream: Read + Write + Send + Sized + 'static {
@@ -84,28 +93,58 @@ fn serve_to_vm(listener: TcpListener, socket: PathBuf, port: u32) {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let [mode, socket, forwards @ ..] = args else {
-        return Err("usage: chbox-relay to-vm VSOCK_SOCKET FORWARD...".into());
-    };
-    if mode != "to-vm" {
-        return Err(format!("unknown mode {mode}"));
+fn serve_to_host(listener: UnixListener, port: u16) {
+    for conn in listener.incoming() {
+        let Ok(vsock) = conn else { continue };
+        thread::spawn(move || {
+            // If nothing listens on the host, dropping vsock closes the VM side.
+            if let Ok(tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                let _ = tcp.set_nodelay(true);
+                let _ = splice(tcp, vsock);
+            }
+        });
     }
-    let mut listeners = Vec::new();
-    for arg in forwards {
-        let f = Forward::parse(arg)?;
-        let listener = TcpListener::bind((f.addr, f.host))
-            .map_err(|e| format!("cannot listen on {}:{}: {e}", f.addr, f.host))?;
-        listeners.push((listener, VSOCK_BASE + u32::from(f.guest)));
+}
+
+const USAGE: &str = "usage: chbox-relay VSOCK_SOCKET (to-vm FORWARD | to-host FORWARD)...";
+
+fn run(args: &[String]) -> Result<(), String> {
+    let [socket, rest @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    if rest.len() % 2 != 0 {
+        return Err(USAGE.into());
+    }
+    let socket = PathBuf::from(socket);
+    let mut workers = Vec::new();
+    for pair in rest.chunks(2) {
+        let dir = match pair[0].as_str() {
+            "to-vm" => Dir::ToVm,
+            "to-host" => Dir::ToHost,
+            other => return Err(format!("unknown direction {other}")),
+        };
+        let f = Forward::parse(&pair[1], dir)?;
+        // Bind everything first: then the threads only serve.
+        workers.push(match dir {
+            Dir::ToVm => {
+                let listener = TcpListener::bind((f.addr, f.host))
+                    .map_err(|e| format!("cannot listen on {}:{}: {e}", f.addr, f.host))?;
+                let (socket, port) = (socket.clone(), VSOCK_BASE + u32::from(f.guest));
+                Box::new(move || serve_to_vm(listener, socket, port)) as Box<dyn FnOnce() + Send>
+            }
+            Dir::ToHost => {
+                let mut path = socket.clone().into_os_string();
+                path.push(format!("_{}", VSOCK_BASE + u32::from(f.host)));
+                let listener = UnixListener::bind(&path)
+                    .map_err(|e| format!("cannot listen on {}: {e}", Path::new(&path).display()))?;
+                Box::new(move || serve_to_host(listener, f.host))
+            }
+        });
     }
     println!("ready");
-    let mut workers = Vec::new();
-    for (listener, port) in listeners {
-        let socket = PathBuf::from(socket);
-        workers.push(thread::spawn(move || serve_to_vm(listener, socket, port)));
-    }
-    for w in workers {
-        let _ = w.join();
+    let threads: Vec<_> = workers.into_iter().map(thread::spawn).collect();
+    for t in threads {
+        let _ = t.join();
     }
     Ok(())
 }

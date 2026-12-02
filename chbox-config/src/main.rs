@@ -60,6 +60,7 @@ fn run() -> Result<ExitCode, String> {
         ["resolve"] => {
             let c = load()?;
             print_warnings(&c);
+            c.check_combination()?;
             for s in SETTINGS {
                 println!("{}={}", s.key, s.resolved(&c.effective(s.key).0));
             }
