@@ -110,6 +110,7 @@ NFT
     --fs tag=nixstore,socket="$CHBOX_RUNDIR/sock/store.sock" tag=repo,socket="$CHBOX_RUNDIR/sock/repo.sock" \
       tag=chbox,socket="$CHBOX_RUNDIR/sock/guest.sock" \
       tag=nixlog,socket="$CHBOX_RUNDIR/sock/log.sock" \
+      tag=state,socket="$CHBOX_RUNDIR/sock/state.sock" \
     --net tap=tap0 \
     --vsock cid=3,socket="$CHBOX_RUNDIR/sock/vsock.sock" \
     "${device_args[@]}" \
@@ -353,6 +354,20 @@ jail --bind "$PWD" "$PWD" "${bwrap_args[@]}" -- virtiofsd \
   --sandbox=none \
   --log-level=error
 
+# The agents' state for this directory (logins, sessions, their settings),
+# read-write at /var/lib/chbox, kept across boots. Only this directory's: a
+# VM can't touch another project's.
+statedir=$(chbox-config state-path)
+run mkdir -p -m 700 "$statedir"
+run mkdir -p "$statedir"/{claude,codex,opencode/{config,share,state}}
+jail --bind "$statedir" "$statedir" -- virtiofsd \
+  --socket-path="$rundir/sock/state.sock" \
+  --shared-dir="$statedir" \
+  --translate-uid="map:1000:$(id -u):1" \
+  --translate-gid="map:100:$(id -g):1" \
+  --sandbox=none \
+  --log-level=error
+
 # Per-launch data for the guest (Claude token, git identity), read-only at
 # /run/chbox. Lives in $rundir, which only the invoking user can read.
 mkdir -m 700 "$rundir/guest"
@@ -407,7 +422,7 @@ jail --ro-bind "$rundir/guest" "$rundir/guest" -- virtiofsd \
   --sandbox=none \
   --log-level=error
 
-for sock in store log repo guest; do
+for sock in store log repo state guest; do
   [ -z "$dry" ] || break
   for _ in $(seq 100); do
     [ -S "$rundir/sock/$sock.sock" ] && break

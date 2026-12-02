@@ -279,10 +279,21 @@ pub fn config_home() -> Result<PathBuf, String> {
     Ok(base.join("chbox"))
 }
 
-/// The file for a directory is named after its path: '/' becomes '-', bytes
-/// outside a safe set become %XX (so the mapping is unambiguous), e.g.
-/// /home/me/src/my-app -> home-me-src-my%2Dapp.conf.
+/// The file for a directory is named after its path, see `dir_name`.
 pub fn dir_config_path(home: &Path, dir: &Path) -> PathBuf {
+    home.join("dirs").join(format!("{}.conf", dir_name(dir)))
+}
+
+/// The directory's persistent agent state (logins, sessions, the agents' own
+/// settings): a subdirectory per agent, shared into the VM read-write.
+pub fn dir_state_path(home: &Path, dir: &Path) -> PathBuf {
+    home.join("state").join(dir_name(dir))
+}
+
+/// A name after the directory's path: '/' becomes '-', bytes outside a safe
+/// set become %XX (so the mapping is unambiguous), e.g.
+/// /home/me/src/my-app -> home-me-src-my%2Dapp.
+fn dir_name(dir: &Path) -> String {
     let bytes = dir.as_os_str().as_bytes();
     let mut name = String::new();
     for &b in bytes.strip_prefix(b"/").unwrap_or(bytes) {
@@ -309,7 +320,7 @@ pub fn dir_config_path(home: &Path, dir: &Path) -> PathBuf {
         name.truncate(150);
         write!(name, "~{:016x}", fnv1a(bytes)).unwrap();
     }
-    home.join("dirs").join(format!("{name}.conf"))
+    name
 }
 
 /// A stable hash (unlike std's), so long names map to the same file over time.
@@ -385,6 +396,7 @@ pub struct Config {
     pub dir: PathBuf,
     pub global_path: PathBuf,
     pub dir_path: PathBuf,
+    pub state_path: PathBuf,
     pub global: BTreeMap<String, String>,
     /// The directory's own settings: what the menu edits and saves.
     pub dircfg: BTreeMap<String, String>,
@@ -419,6 +431,7 @@ impl Config {
             dir: dir.to_path_buf(),
             global_path,
             dir_path,
+            state_path: dir_state_path(home, dir),
             global: global.values,
             dircfg: own.values,
             extra: own.extra,
@@ -503,7 +516,8 @@ impl Config {
         } else {
             " (not created yet)"
         };
-        writeln!(out, "config:    {}{missing}\n", self.dir_path.display()).unwrap();
+        writeln!(out, "config:    {}{missing}", self.dir_path.display()).unwrap();
+        writeln!(out, "state:     {}\n", self.state_path.display()).unwrap();
         for s in SETTINGS {
             let (value, source) = self.effective(s.key);
             let source = match source {
@@ -562,6 +576,10 @@ mod tests {
         let n = name(&long);
         assert!(n.len() < 255);
         assert_ne!(n, name(&format!("{long}y")));
+        assert_eq!(
+            dir_state_path(home, Path::new("/home/me/src/my-app")),
+            Path::new("/h/state/home-me-src-my%2Dapp")
+        );
     }
 
     #[test]

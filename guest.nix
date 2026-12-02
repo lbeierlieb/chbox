@@ -5,8 +5,8 @@
   ...
 }:
 let
-  # Home is a tmpfs, so these are copied fresh on every boot. The login adds
-  # the boxed directory, whose path is only known then, as a trusted project.
+  # Merged into Claude's persistent files on every boot. The login adds the
+  # boxed directory, whose path is only known then, as a trusted project.
   claudeJson = pkgs.writeText "claude.json" (
     builtins.toJSON {
       hasCompletedOnboarding = true;
@@ -106,6 +106,14 @@ in
       mount -t virtiofs repo "$repo"
     '';
   };
+  # The agents' state for the boxed directory, kept on the host across boots:
+  # a subdirectory per agent, where it keeps logins, sessions and settings.
+  fileSystems."/var/lib/chbox" = {
+    device = "state";
+    fsType = "virtiofs";
+  };
+  environment.variables.CLAUDE_CONFIG_DIR = "/var/lib/chbox/claude";
+
   # Per-launch data from run.sh: claude-token, git-name, git-email,
   # repo-path and the port forwards.
   fileSystems."/run/chbox" = {
@@ -211,13 +219,18 @@ in
         export GIT_AUTHOR_EMAIL=$(< /run/chbox/git-email) GIT_COMMITTER_EMAIL=$(< /run/chbox/git-email)
       fi
       repo=$(< /run/chbox/repo-path)
-      if [ ! -e ~/.claude.json ]; then
-        (umask 077; ${lib.getExe pkgs.jq} --arg repo "$repo" \
-          '.projects[$repo].hasTrustDialogAccepted = true' ${claudeJson} > ~/.claude.json)
-      fi
-      mkdir -p ~/.claude
-      [ -e ~/.claude/settings.json ] || install -m 600 ${claudeSettings} ~/.claude/settings.json
-      [ -e ~/.claude/CLAUDE.md ] || install -m 600 ${claudeMd} ~/.claude/CLAUDE.md
+      # chbox's keys win over what's there; CLAUDE.md is chbox's alone.
+      merge() { # FILE BASE FILTER [JQ OPTIONS]: FILE becomes FILE * BASE | FILTER
+        local file=$1 base=$2 filter=$3
+        shift 3
+        [ -s "$file" ] || echo '{}' > "$file"
+        (umask 077; ${lib.getExe pkgs.jq} -s "$@" ".[0] * .[1] | $filter" "$file" "$base" > "$file.chbox")
+        mv "$file.chbox" "$file"
+      }
+      merge "$CLAUDE_CONFIG_DIR/.claude.json" ${claudeJson} \
+        '.projects[$repo].hasTrustDialogAccepted = true' --arg repo "$repo"
+      merge "$CLAUDE_CONFIG_DIR/settings.json" ${claudeSettings} .
+      install -m 600 ${claudeMd} "$CLAUDE_CONFIG_DIR/CLAUDE.md"
       exec tmux new-session -A -s main -c "$repo" \
         "claude --dangerously-skip-permissions; exec bash"
     fi
