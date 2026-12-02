@@ -54,6 +54,7 @@ NFT
       tag=chbox,socket="$CHBOX_RUNDIR/sock/guest.sock" \
     --disk path="$CHBOX_DISK",image_type=raw \
     --net tap=tap0 \
+    --vsock cid=3,socket="$CHBOX_RUNDIR/sock/vsock.sock" \
     --console tty \
     --serial off
 fi
@@ -85,6 +86,8 @@ while IFS='=' read -r key value; do
   cfg[$key]=$value
 done <<< "$settings"
 CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]} DISK_SIZE=${cfg[DISK_SIZE]}
+# Each is ADDR/HOSTPORT:VMPORT.
+read -ra forward_to_vm <<< "${cfg[FORWARD_TO_VM]}"
 
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 disk=
@@ -217,6 +220,10 @@ else
 fi
 git config --get user.name > "$rundir/guest/git-name" || true
 git config --get user.email > "$rundir/guest/git-email" || true
+# The VM ports the guest relays vsock connections to.
+for f in "${forward_to_vm[@]}"; do
+  echo "${f##*:}"
+done > "$rundir/guest/forward-to-vm"
 
 jail --ro-bind "$rundir/guest" "$rundir/guest" -- virtiofsd \
   --socket-path="$rundir/sock/guest.sock" \
@@ -242,8 +249,28 @@ cmdline+=" chbox.registration=$REGISTRATION"
 
 host_addrs=$(ip -4 -o addr show | awk '{ sub("/.*", "", $4); print $4 }' | paste -sd,)
 
+# Port forwards into the VM don't touch the network: chbox-relay listens on the
+# host and connects through cloud-hypervisor's vsock socket, the guest hands
+# that on to 127.0.0.1. The relay says "ready" once it listens on every port,
+# or exits with the reason.
+if [ ${#forward_to_vm[@]} -gt 0 ]; then
+  setpriv --pdeathsig KILL chbox-relay to-vm "$rundir/sock/vsock.sock" "${forward_to_vm[@]}" \
+    > "$rundir/relay-ready" &
+  relay=$!
+  until [ -s "$rundir/relay-ready" ]; do
+    kill -0 "$relay" 2>/dev/null || exit 1
+    sleep 0.02
+  done
+fi
+
 echo "chbox: booting VM ($CPUS CPUs, $MEMORY), shut down with: sudo poweroff"
-# IPv4 only; no port forwarding in either direction; nothing maps to the host.
+for f in "${forward_to_vm[@]}"; do
+  addr=${f%%/*} ports=${f#*/}
+  [ "$addr" != 127.0.0.1 ] || addr=localhost
+  echo "chbox: forwarding $addr:${ports%%:*} to port ${ports##*:} in the VM"
+done
+# IPv4 only; pasta forwards no ports and nothing maps to the host. Forwards
+# to the VM go over vsock (above).
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.

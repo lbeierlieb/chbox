@@ -93,6 +93,25 @@ in
     gateway = [ "10.200.0.1" ];
   };
 
+  # Port forwards from the host (FORWARD_TO_VM) arrive over vsock, not the
+  # network: chbox-relay on the host connects to vsock port 65536 + VM port
+  # (unprivileged, whatever the VM port), and this hands that on to 127.0.0.1.
+  boot.kernelModules = [ "vmw_vsock_virtio_transport" ];
+  systemd.services.chbox-forward-to-vm = {
+    wantedBy = [ "multi-user.target" ];
+    requires = [ "run-chbox.mount" ];
+    after = [ "run-chbox.mount" ];
+    path = [ pkgs.socat ];
+    # /run/chbox is only readable for dev.
+    serviceConfig.User = "dev";
+    script = ''
+      for port in $(< /run/chbox/forward-to-vm); do
+        socat VSOCK-LISTEN:$((65536 + port)),fork,reuseaddr TCP:127.0.0.1:"$port" &
+      done
+      wait
+    '';
+  };
+
   users.mutableUsers = false;
   users.allowNoPasswordLogin = true; # autologin only
   users.users.dev = {
