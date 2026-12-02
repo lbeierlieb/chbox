@@ -215,9 +215,9 @@ in
   };
   # On the console login: pick up the per-launch data, skip the agents'
   # first-run prompts, and start tmux with the chosen agent in the first pane
-  # (a shell once it exits). It runs without permission prompts: the VM is the
-  # sandbox. Leaving tmux ends the login; getty logs in again. `vm-poweroff`
-  # exits the VM.
+  # (a shell once it exits, or right away with none). It runs without
+  # permission prompts: the VM is the sandbox. Leaving tmux ends the login;
+  # getty logs in again. `vm-poweroff` exits the VM.
   programs.bash.loginShellInit = ''
     if [ -z "''${TMUX-}" ] && [ "$(tty)" = /dev/hvc0 ]; then
       if [ -s /run/chbox/claude-token ]; then
@@ -251,6 +251,7 @@ in
       case $(< /run/chbox/agent) in
         codex) agent="codex --dangerously-bypass-approvals-and-sandbox" ;;
         opencode) agent="opencode --auto" ;;
+        none) exec tmux new-session -A -s main -c "$repo" ;;
         *) agent="claude --dangerously-skip-permissions" ;;
       esac
       exec tmux new-session -A -s main -c "$repo" "$agent; exec bash"

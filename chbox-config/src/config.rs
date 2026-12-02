@@ -170,15 +170,16 @@ pub struct Setting {
 
 pub const ON_OFF: &[&str] = &["on", "off"];
 
-/// The coding agents in the VM, by the command that starts them.
-pub const AGENTS: &[&str] = &["claude", "codex", "opencode"];
+/// The coding agents in the VM, by the command that starts them, or none
+/// (just a shell).
+pub const AGENTS: &[&str] = &["claude", "codex", "opencode", "none"];
 
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "AGENT",
         label: "Agent",
-        help: "the coding agent that starts in the VM: claude (Claude Code), codex or \
-               opencode. The others are installed too, to start by hand",
+        help: "the coding agent that starts in the VM: claude (Claude Code), codex, \
+               opencode, or none for just a shell. All are installed, to start by hand",
         default: "claude",
         kind: Kind::Choice(AGENTS),
         sudo: false,
