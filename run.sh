@@ -4,15 +4,63 @@
 GUEST_NET=10.200.0
 DNS_FWD=192.0.2.53
 
+# With CHBOX_DRY_RUN set, chbox prints the commands that start or change
+# something instead of running them: the settings menu shows them that way.
+# They go to the original stdout, whatever the command's own output is
+# redirected to.
+dry=
+# Shell quoting, only where needed.
+quote() {
+  case $1 in
+    "" | *[!A-Za-z0-9_./:=,@%+-]*) printf "'%s'" "${1//\'/\'\\\'\'}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+if [ -n "${CHBOX_DRY_RUN-}" ]; then
+  dry=1
+  exec {dry_out}>&1
+fi
+run() {
+  if [ -n "$dry" ]; then
+    # Long commands get a line per option, and a blank line after them.
+    local short long arg q
+    short=$(quote "$1") long=$short
+    shift
+    for arg in "$@"; do
+      q=$(quote "$arg")
+      short+=" $q"
+      case $arg in --*) long+=$' \\\n    ' ;; *) long+=" " ;; esac
+      long+=$q
+    done
+    if [ ${#short} -le 100 ]; then echo "$short"; else printf '%s\n\n' "$long"; fi >&"$dry_out"
+  else
+    "$@"
+  fi
+}
+# The same in the background.
+start() {
+  if [ -n "$dry" ]; then run "$@"; else "$@" & fi
+}
+# The same with $1 as the command's input.
+feed() {
+  local input=$1
+  shift
+  if [ -n "$dry" ]; then
+    printf '%s <<EOF\n%s\nEOF\n' "$(dry_out=1 run "$@")" "$input" >&"$dry_out"
+  else
+    "$@" <<< "$input"
+  fi
+}
+
 # Second stage: runs as root of pasta's user+network namespace. Creates the tap
 # for the VM, NATs it to pasta's uplink, and firewalls it off from everything
 # but the public internet. Then becomes the VM.
 if [ "${1-}" = --in-netns ]; then
-  ip tuntap add dev tap0 mode tap
-  ip addr add "$GUEST_NET.1/24" dev tap0
-  ip link set tap0 up
-  echo 1 > /proc/sys/net/ipv4/ip_forward
-  nft -f - <<NFT
+  run ip tuntap add dev tap0 mode tap
+  run ip addr add "$GUEST_NET.1/24" dev tap0
+  run ip link set tap0 up
+  feed 1 dd of=/proc/sys/net/ipv4/ip_forward status=none
+  feed "$(cat <<NFT
 table ip chbox {
   set blocked {
     type ipv4_addr; flags interval
@@ -42,6 +90,7 @@ table ip chbox {
   }
 }
 NFT
+)" nft -f -
 
   device_args=()
   # shellcheck disable=SC2086 # space-separated addresses
@@ -51,7 +100,8 @@ NFT
   [ ${#device_args[@]} -eq 0 ] || device_args=(--device "${device_args[@]}")
 
   # Dies with pasta, so the VM never outlives the launcher.
-  exec setpriv --pdeathsig KILL cloud-hypervisor \
+  # shellcheck disable=SC2054 # the commas belong to the options
+  vm=(setpriv --pdeathsig KILL cloud-hypervisor
     --kernel "$KERNEL" \
     --initramfs "$INITRD" \
     --cmdline "$CHBOX_CMDLINE" \
@@ -64,7 +114,12 @@ NFT
     --vsock cid=3,socket="$CHBOX_RUNDIR/sock/vsock.sock" \
     "${device_args[@]}" \
     --console tty \
-    --serial off
+    --serial off)
+  if [ -n "$dry" ]; then
+    run "${vm[@]}"
+    exit 0
+  fi
+  exec "${vm[@]}"
 fi
 
 # Canonical path: names the config file. protect() compares realpath output
@@ -99,13 +154,16 @@ case ${1-} in
   --show-config) exec chbox-config show ;;
   *) echo "chbox: unknown option: $1" >&2; chbox-config help >&2; exit 2 ;;
 esac
-menu_rc=0
-chbox-config menu "${menu_args[@]}" || menu_rc=$?
-case $menu_rc in
-  0) ;;
-  3) exit 0 ;; # quit instead of booting
-  *) exit "$menu_rc" ;;
-esac
+# A dry run comes from the menu, with the settings it shows.
+if [ -z "$dry" ]; then
+  menu_rc=0
+  CHBOX_LAUNCHER=$0 chbox-config menu "${menu_args[@]}" || menu_rc=$?
+  case $menu_rc in
+    0) ;;
+    3) exit 0 ;; # quit instead of booting
+    *) exit "$menu_rc" ;;
+  esac
+fi
 declare -A cfg
 settings=$(chbox-config resolve)
 while IFS='=' read -r key value; do
@@ -141,11 +199,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+if [ -n "$dry" ]; then
+  echo "# What chbox would run, $rundir being its temporary directory."
+fi
 
 # The VM runs from the host's store: keep chbox's closure (with the guest
 # system) from the host's garbage collection while it runs. The root is in
 # $rundir and goes away with it.
-if ! nix-store --add-root "$rundir/gcroot" --indirect --realise \
+if ! run nix-store --add-root "$rundir/gcroot" --indirect --realise \
   "$(dirname "$(dirname "$(realpath "$0")")")" > /dev/null; then
   echo "chbox: warning: could not protect the VM's files from garbage collection" >&2
 fi
@@ -185,15 +246,19 @@ if [ ${#pci_devices[@]} -gt 0 ]; then
   if [ -z "$ready" ]; then
     echo "chbox: PCI passthrough needs root (sudo) to set up the devices and memory limit"
     for line in "${rebind[@]}"; do echo "$line"; done
-    # Children inherit the pipe to its stdin: it only closes, and the helper
-    # only gives the devices back, once all of them (the VM above all) are gone.
-    exec {vfio_in}> >(exec sudo "$VFIO_HELPER" "$$" "$memlock" "${pci_devices[@]}" \
-      > "$rundir/vfio-ready")
-    vfio=$!
-    until [ -s "$rundir/vfio-ready" ]; do
-      kill -0 "$vfio" 2>/dev/null || exit 1
-      sleep 0.05
-    done
+    helper=(sudo "$VFIO_HELPER" "$$" "$memlock" "${pci_devices[@]}")
+    if [ -n "$dry" ]; then
+      run "${helper[@]}"
+    else
+      # Children inherit the pipe to its stdin: it only closes, and the helper
+      # only gives the devices back, once all of them (the VM above all) are gone.
+      exec {vfio_in}> >(exec "${helper[@]}" > "$rundir/vfio-ready")
+      vfio=$!
+      until [ -s "$rundir/vfio-ready" ]; do
+        kill -0 "$vfio" 2>/dev/null || exit 1
+        sleep 0.05
+      done
+    fi
   fi
 fi
 
@@ -203,8 +268,9 @@ fi
 # only sees what it serves, plus /nix/store (its own program), /proc (it reopens
 # files via /proc/self/fd) and the socket directory.
 mkdir "$rundir/sock"
+# Starts its command in the background, jailed.
 jail() {
-  setpriv --pdeathsig KILL bwrap --unshare-all --die-with-parent --new-session \
+  start setpriv --pdeathsig KILL bwrap --unshare-all --die-with-parent --new-session \
     --ro-bind /nix/store /nix/store --proc /proc --dev /dev \
     --bind "$rundir/sock" "$rundir/sock" "$@"
 }
@@ -219,7 +285,7 @@ jail -- virtiofsd \
   --translate-uid=map:0:65534:1 \
   --translate-gid=map:0:65534:1 \
   --sandbox=none \
-  --log-level=error &
+  --log-level=error
 
 # The host's build logs, for `nix log` in the VM. There may be none yet.
 logdir=/nix/var/log/nix
@@ -231,7 +297,7 @@ jail --ro-bind "$logdir" "$logdir" -- virtiofsd \
   --translate-uid=map:0:65534:1 \
   --translate-gid=map:0:65534:1 \
   --sandbox=none \
-  --log-level=error &
+  --log-level=error
 
 # Git files that make the host run code later (hooks, config and the files it
 # includes) are read-only for the guest, even for root in it: the repo's
@@ -256,7 +322,7 @@ protect() {
   bwrap_args+=(--ro-bind "$path" "$path")
 }
 if [ -d .git ]; then
-  mkdir -p .git/hooks
+  run mkdir -p .git/hooks
   protect .git/hooks
   protect .git/config
   protect .git/config.worktree
@@ -268,7 +334,7 @@ if [ -d .git ]; then
   # A hooksPath inside the worktree (.githooks/, .husky/...) holds tracked hooks.
   if hooks_path=$(git config --get core.hooksPath); then
     case $hooks_path in /*) ;; *) hooks_path=$PWD/$hooks_path ;; esac
-    case $(realpath -m "$hooks_path") in "$PWD"/*) mkdir -p "$hooks_path" ;; esac
+    case $(realpath -m "$hooks_path") in "$PWD"/*) run mkdir -p "$hooks_path" ;; esac
     protect "$hooks_path"
   fi
   # Submodules keep their own hooks and config under .git/modules.
@@ -285,7 +351,7 @@ jail --bind "$PWD" "$PWD" "${bwrap_args[@]}" -- virtiofsd \
   --translate-uid="map:1000:$(id -u):1" \
   --translate-gid="map:100:$(id -g):1" \
   --sandbox=none \
-  --log-level=error &
+  --log-level=error
 
 # Per-launch data for the guest (Claude token, git identity), read-only at
 # /run/chbox. Lives in $rundir, which only the invoking user can read.
@@ -299,7 +365,7 @@ if [ -z "$token" ] && [ -r "$tokenfile" ]; then
   token=$(< "$tokenfile")
 fi
 # First run: create a long-lived token on the host and keep it for next time.
-if [ -z "$token" ] && [ -t 0 ]; then
+if [ -z "$token" ] && [ -t 0 ] && [ -z "$dry" ]; then
   # Ask first: setup-token's login screen is hard to back out of.
   read -rp "chbox: no Claude token yet. Create one now with 'claude setup-token'? [Y/n] " answer
   if [[ ! $answer =~ ^[Nn] ]] && claude setup-token; then
@@ -339,9 +405,10 @@ jail --ro-bind "$rundir/guest" "$rundir/guest" -- virtiofsd \
   --translate-uid="map:1000:$(id -u):1" \
   --translate-gid="map:100:$(id -g):1" \
   --sandbox=none \
-  --log-level=error &
+  --log-level=error
 
 for sock in store log repo guest; do
+  [ -z "$dry" ] || break
   for _ in $(seq 100); do
     [ -S "$rundir/sock/$sock.sock" ] && break
     sleep 0.05
@@ -361,17 +428,19 @@ host_addrs=$(ip -4 -o addr show | awk '{ sub("/.*", "", $4); print $4 }' | paste
 relay_args=(nix-daemon)
 for f in "${forward_to_vm[@]}"; do relay_args+=(to-vm "$f"); done
 for f in "${forward_to_host[@]}"; do relay_args+=(to-host "$f"); done
-setpriv --pdeathsig KILL chbox-relay "$rundir/sock/vsock.sock" "${relay_args[@]}" \
-  > "$rundir/relay-ready" &
-relay=$!
-until [ -s "$rundir/relay-ready" ]; do
+start setpriv --pdeathsig KILL chbox-relay "$rundir/sock/vsock.sock" "${relay_args[@]}" \
+  > "$rundir/relay-ready"
+relay=${!-}
+until [ -n "$dry" ] || [ -s "$rundir/relay-ready" ]; do
   kill -0 "$relay" 2>/dev/null || exit 1
   sleep 0.02
 done
 
 nested=
 [ "$NESTED" = on ] || nested=", no nested VMs"
-echo "chbox: booting VM ($CPUS CPUs, $MEMORY$nested), shut down with: sudo poweroff"
+if [ -z "$dry" ]; then
+  echo "chbox: booting VM ($CPUS CPUs, $MEMORY$nested), shut down with: sudo poweroff"
+fi
 for f in "${forward_to_vm[@]}"; do
   addr=${f%%/*} ports=${f#*/}
   [ "$addr" != 127.0.0.1 ] || addr=localhost
@@ -389,10 +458,18 @@ done
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.
-CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY CHBOX_NESTED=$NESTED CHBOX_PCI_DEVICES="${pci_devices[*]}" \
-CHBOX_RUNDIR=$rundir CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
-  setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4 \
-    --map-host-loopback none --dns-forward "$DNS_FWD" \
-    -t none -u none -T none -U none \
-    -- "$0" --in-netns <&0 &
+netns_env=(CHBOX_CPUS="$CPUS" CHBOX_MEMORY="$MEMORY" CHBOX_NESTED="$NESTED"
+  CHBOX_PCI_DEVICES="${pci_devices[*]}" CHBOX_RUNDIR="$rundir"
+  CHBOX_CMDLINE="$cmdline" CHBOX_HOST_ADDRS="$host_addrs")
+pasta=(setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4
+  --map-host-loopback none --dns-forward "$DNS_FWD"
+  -t none -u none -T none -U none
+  -- "$0" --in-netns)
+if [ -n "$dry" ]; then
+  run env "${netns_env[@]}" "${pasta[@]}"
+  echo "# Then, in pasta's namespace ($0 --in-netns):"
+  env "${netns_env[@]}" CHBOX_DRY_RUN=1 "$0" --in-netns
+  exit 0
+fi
+env "${netns_env[@]}" "${pasta[@]}" <&0 &
 wait $!

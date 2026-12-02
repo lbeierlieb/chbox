@@ -3,8 +3,10 @@
 //! List settings (port forwards, PCI devices) open a submenu.
 
 use std::collections::BTreeSet;
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
@@ -34,7 +36,101 @@ enum Mode {
     Sub(Sub),
     /// The submenu of PCI devices.
     Pci(Box<PciSub>),
+    /// What booting would run.
+    Commands(Commands),
     ConfirmQuit,
+}
+
+/// The launcher's output in a dry run: the commands it would run, and its
+/// messages.
+struct Commands {
+    lines: Vec<String>,
+    /// The first line shown, of the lines as wrapped to the screen.
+    scroll: usize,
+}
+
+impl Commands {
+    /// Runs the launcher (run.sh, which passes its path) with CHBOX_DRY_RUN
+    /// and `settings` as CHBOX_<KEY> variables, from `dir`.
+    fn load(dir: &Path, settings: &[(String, String)]) -> Result<Self, String> {
+        let launcher = std::env::var_os("CHBOX_LAUNCHER")
+            .ok_or("Only when started by chbox: it knows what it would run")?;
+        let mut cmd = Command::new(launcher);
+        cmd.current_dir(dir)
+            .env("CHBOX_DRY_RUN", "1")
+            .stdin(Stdio::null());
+        for (key, value) in settings {
+            cmd.env(format!("CHBOX_{key}"), value);
+        }
+        // Messages where they happen, between the commands.
+        let (mut reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+        cmd.stdout(writer.try_clone().map_err(|e| e.to_string())?)
+            .stderr(writer);
+        let mut child = cmd.spawn().map_err(|e| format!("chbox: {e}"))?;
+        drop(cmd); // its copies of the pipe: reading ends when the launcher's do
+        let mut out = String::new();
+        let read = reader.read_to_string(&mut out);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        read.map_err(|e| e.to_string())?;
+        let mut lines: Vec<String> = out.lines().map(String::from).collect();
+        if !status.success() {
+            lines.push(String::new());
+            lines.push("chbox would stop here, without booting.".into());
+        }
+        Ok(Commands { lines, scroll: 0 })
+    }
+
+    /// The lines as they fit `width`, styled: comments dim, messages yellow
+    /// (errors red).
+    fn wrapped(&self, width: usize) -> Vec<Line<'static>> {
+        let width = width.max(10);
+        let mut out = Vec::new();
+        for line in &self.lines {
+            let style = if line.starts_with('#') {
+                Style::new().dim()
+            } else if line.contains("error:") || line.starts_with("chbox would stop") {
+                Style::new().red()
+            } else if line.starts_with("chbox:") || line.starts_with("       ") {
+                Style::new().yellow()
+            } else {
+                Style::new()
+            };
+            let chars: Vec<char> = line.chars().collect();
+            if chars.is_empty() {
+                out.push(Line::from(""));
+            }
+            // Continued lines are indented a bit further.
+            let mut rest = &chars[..];
+            let mut first = true;
+            while !rest.is_empty() {
+                let room = if first { width } else { width - 6 };
+                let (now, later) = rest.split_at(room.min(rest.len()));
+                let indent = if first { "" } else { "      " };
+                out.push(Line::styled(
+                    format!("{indent}{}", now.iter().collect::<String>()),
+                    style,
+                ));
+                rest = later;
+                first = false;
+            }
+        }
+        out
+    }
+
+    fn on_key(&mut self, code: KeyCode, page: usize) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll += 1,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll += page,
+            KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.scroll = usize::MAX,
+            KeyCode::Esc | KeyCode::Char('q' | 'c' | 'h') | KeyCode::Left => return false,
+            _ => {}
+        }
+        // draw() keeps it within the text.
+        true
+    }
 }
 
 /// A row of the PCI submenu.
@@ -261,6 +357,8 @@ struct App {
     mode: Mode,
     dirty: bool,
     status: Option<(String, Color)>,
+    /// Lines to scroll by a page in the commands view, as last drawn.
+    page: usize,
 }
 
 pub fn run(cfg: Config) -> Result<Outcome, String> {
@@ -499,6 +597,7 @@ impl App {
             table: TableState::default().with_selected(0),
             mode: Mode::List,
             dirty: false,
+            page: 10,
             status,
         }
     }
@@ -556,9 +655,35 @@ impl App {
                     self.close_sub();
                 }
             }
+            Mode::Commands(c) => {
+                if !c.on_key(key.code, self.page) {
+                    self.mode = Mode::List;
+                }
+            }
             Mode::ConfirmQuit => return self.on_confirm_key(key.code),
         }
         None
+    }
+
+    /// Shows what booting would run, with the settings as they are in the
+    /// menu, saved or not.
+    fn show_commands(&mut self) {
+        let settings: Vec<(String, String)> = SETTINGS
+            .iter()
+            .map(|s| {
+                let value = self.cfg.effective(s.key).0;
+                // An empty variable counts as unset; "," is an empty list too.
+                let value = if value.is_empty() { ",".into() } else { value };
+                (s.key.to_string(), value)
+            })
+            .collect();
+        match Commands::load(&self.cfg.dir, &settings) {
+            Ok(c) => {
+                self.mode = Mode::Commands(c);
+                self.status = None;
+            }
+            Err(e) => self.status = Some((e, Color::Red)),
+        }
     }
 
     fn open_sub(&mut self, setting: &'static Setting) {
@@ -640,6 +765,7 @@ impl App {
             KeyCode::Char('s') => {
                 self.save();
             }
+            KeyCode::Char('c') => self.show_commands(),
             KeyCode::Char('b') => {
                 // Booting would fail on it; saving is still fine.
                 if let Err(e) = self.cfg.check_combination() {
@@ -816,6 +942,28 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
+        if let Mode::Commands(c) = &mut self.mode {
+            let [area, keys_area] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(f.area());
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .title(Line::from(vec![
+                    " chbox ".bold(),
+                    format!("{} ", tilde(&self.cfg.dir)).into(),
+                    "› what booting would run ".bold(),
+                ]))
+                .padding(Padding::horizontal(1));
+            let inner = block.inner(area);
+            let lines = c.wrapped(usize::from(inner.width));
+            let height = usize::from(inner.height);
+            self.page = height.saturating_sub(1).max(1);
+            c.scroll = c.scroll.min(lines.len().saturating_sub(height));
+            let shown: Vec<Line> = lines.into_iter().skip(c.scroll).take(height).collect();
+            f.render_widget(Paragraph::new(shown).block(block), area);
+            let hints = [("↑↓", "scroll"), ("space", "page"), ("esc", "back")];
+            f.render_widget(key_hints(&hints), keys_area);
+            return;
+        }
         let help = self.help();
         let rows = match &self.mode {
             Mode::Sub(sub) => sub.entries.len().max(1) + usize::from(sub.edit.is_some()) + 1,
@@ -974,8 +1122,10 @@ impl App {
                 ("⌫", "reset"),
                 ("s", "save"),
                 ("b", "save & boot"),
+                ("c", "commands"),
                 ("q", "quit"),
             ],
+            Mode::Commands(_) => &[], // drawn on its own, see the start
             Mode::Edit(_) => &[("⏎", "confirm"), ("esc", "cancel"), ("^U", "clear")],
             Mode::Sub(sub) if sub.edit.is_some() => {
                 &[("⏎", "confirm"), ("esc", "cancel"), ("^U", "clear")]
