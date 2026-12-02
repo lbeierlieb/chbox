@@ -62,6 +62,10 @@ NFT
     --serial off
 fi
 
+# Canonical path: protect() compares realpath output against it, and a
+# symlinked $PWD would match nothing.
+cd -P .
+
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 disk=
 cleanup() {
