@@ -368,27 +368,39 @@ jail --bind "$statedir" "$statedir" -- virtiofsd \
   --sandbox=none \
   --log-level=error
 
-# Per-launch data for the guest (Claude token, git identity), read-only at
+# Per-launch data for the guest (settings, keys, git identity), read-only at
 # /run/chbox. Lives in $rundir, which only the invoking user can read.
 mkdir -m 700 "$rundir/guest"
-tokenfile=${XDG_CONFIG_HOME:-$HOME/.config}/chbox/claude-token
-token=${CLAUDE_CODE_OAUTH_TOKEN:-}
-if [ -z "$token" ] && [ -r "$tokenfile" ]; then
-  if [ -n "$(find "$tokenfile" -perm /077)" ]; then
-    echo "chbox: warning: $tokenfile is accessible by other users, chmod 600 it" >&2
+printf '%s\n' "$settings" > "$rundir/guest/settings"
+# The agents' keys, the same for every directory (set in the menu).
+confdir=${XDG_CONFIG_HOME:-$HOME/.config}/chbox
+read_key() {
+  [ -s "$confdir/$1" ] || return 0
+  if [ -n "$(find "$confdir/$1" -perm /077)" ]; then
+    echo "chbox: warning: $confdir/$1 is accessible by other users, chmod 600 it" >&2
   fi
-  token=$(< "$tokenfile")
+  cat "$confdir/$1"
+}
+for key in anthropic-api-key openai-api-key; do
+  value=$(read_key "$key")
+  [ -z "$value" ] || (umask 077; printf '%s\n' "$value" > "$rundir/guest/$key")
+done
+tokenfile=$confdir/claude-token
+token=${CLAUDE_CODE_OAUTH_TOKEN:-$(read_key claude-token)}
+# First run with Claude and no key for it: create a long-lived token on the
+# host and keep it for next time.
+claude_needs_login=
+if [ -z "$token" ] && [ "${cfg[AGENT]}" = claude ] && [ ! -s "$rundir/guest/anthropic-api-key" ]; then
+  claude_needs_login=1
 fi
-# First run with Claude: create a long-lived token on the host and keep it
-# for next time.
-if [ -z "$token" ] && [ "${cfg[AGENT]}" = claude ] && [ -t 0 ] && [ -z "$dry" ]; then
+if [ -n "$claude_needs_login" ] && [ -t 0 ] && [ -z "$dry" ]; then
   # Ask first: setup-token's login screen is hard to back out of.
   read -rp "chbox: no Claude token yet. Create one now with 'claude setup-token'? [Y/n] " answer
   if [[ ! $answer =~ ^[Nn] ]] && claude setup-token; then
     read -rsp "chbox: paste the token shown above (empty to skip): " token
     echo >&2
     if [ -n "$token" ]; then
-      mkdir -p "$(dirname "$tokenfile")"
+      mkdir -p "$confdir"
       (umask 077; printf '%s\n' "$token" > "$tokenfile")
       echo "chbox: saved to $tokenfile" >&2
     fi
@@ -396,16 +408,14 @@ if [ -z "$token" ] && [ "${cfg[AGENT]}" = claude ] && [ -t 0 ] && [ -z "$dry" ];
 fi
 if [ -n "$token" ]; then
   (umask 077; printf '%s\n' "$token" > "$rundir/guest/claude-token")
-elif [ "${cfg[AGENT]}" = claude ]; then
+elif [ -n "$claude_needs_login" ]; then
   echo "chbox: no Claude token, Claude will ask you to log in in the VM (once per" >&2
-  echo "       directory). To skip that, save a 'claude setup-token' token to" >&2
-  echo "       $tokenfile" >&2
-  echo "       (or export CLAUDE_CODE_OAUTH_TOKEN)." >&2
+  echo "       directory). To skip that, set a 'claude setup-token' token or an API" >&2
+  echo "       key in the menu (chbox -m, Claude Code)." >&2
 fi
 git config --get user.name > "$rundir/guest/git-name" || true
 git config --get user.email > "$rundir/guest/git-email" || true
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
-printf '%s\n' "${cfg[AGENT]}" > "$rundir/guest/agent"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.
 for f in "${forward_to_vm[@]}"; do

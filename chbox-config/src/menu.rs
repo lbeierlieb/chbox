@@ -18,8 +18,8 @@ use ratatui::widgets::{
 use ratatui::{DefaultTerminal, Frame};
 
 use chbox_config::config::{
-    Config, Dir, Forward, Kind, SETTINGS, Setting, Source, check_forwards, join_forwards,
-    parse_forwards,
+    AGENT_MENUS, AgentMenu, Config, Dir, Forward, Kind, SETTINGS, Secret, Setting, Source,
+    check_forwards, join_forwards, parse_forwards,
 };
 use chbox_config::pci::{self, Device, Names, UsbDevice};
 
@@ -350,9 +350,22 @@ impl PciSub {
     }
 }
 
+/// A row of the main list or of an agent's submenu.
+#[derive(Clone, Copy)]
+enum Entry {
+    Setting(&'static Setting),
+    /// Opens the agent's submenu.
+    Agent(&'static AgentMenu),
+    Secret(&'static Secret),
+}
+
 struct App {
     iommu: bool,
     cfg: Config,
+    /// The agent submenu shown instead of the main list.
+    menu: Option<&'static AgentMenu>,
+    /// The main list's selected row, while a submenu is open.
+    main_row: usize,
     table: TableState,
     mode: Mode,
     dirty: bool,
@@ -594,6 +607,8 @@ impl App {
         App {
             iommu: pci::iommu_available(Path::new("/sys")),
             cfg,
+            menu: None,
+            main_row: 0,
             table: TableState::default().with_selected(0),
             mode: Mode::List,
             dirty: false,
@@ -602,8 +617,48 @@ impl App {
         }
     }
 
-    fn selected(&self) -> &'static Setting {
-        &SETTINGS[self.table.selected().unwrap_or(0).min(SETTINGS.len() - 1)]
+    /// The rows shown: the main list (the agents' submenus after the agent
+    /// setting), or the open submenu's keys and settings.
+    fn entries(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        match self.menu {
+            None => {
+                for s in SETTINGS.iter().filter(|s| s.agent.is_none()) {
+                    entries.push(Entry::Setting(s));
+                    if s.key == "AGENT" {
+                        entries.extend(AGENT_MENUS.iter().map(Entry::Agent));
+                    }
+                }
+            }
+            Some(menu) => {
+                entries.extend(menu.secrets.iter().map(|s| Entry::Secret(s)));
+                entries.extend(
+                    SETTINGS
+                        .iter()
+                        .filter(|s| s.agent == Some(menu.agent))
+                        .map(Entry::Setting),
+                );
+            }
+        }
+        entries
+    }
+
+    fn selected(&self) -> Entry {
+        let entries = self.entries();
+        entries[self.table.selected().unwrap_or(0).min(entries.len() - 1)]
+    }
+
+    fn open_menu(&mut self, menu: &'static AgentMenu) {
+        self.main_row = self.table.selected().unwrap_or(0);
+        self.menu = Some(menu);
+        self.table = TableState::default().with_selected(0);
+        self.status = None;
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.table = TableState::default().with_selected(self.main_row);
+        self.status = None;
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<Outcome, String> {
@@ -724,43 +779,81 @@ impl App {
     }
 
     fn on_list_key(&mut self, code: KeyCode) -> Option<Outcome> {
-        let s = self.selected();
-        match code {
-            code if navigate(&mut self.table, SETTINGS.len(), code) => {}
-            KeyCode::Enter | KeyCode::Char('e') | KeyCode::Right | KeyCode::Char('l') => {
-                if s.kind == Kind::Devices && !self.iommu && self.cfg.effective(s.key).0.is_empty()
-                {
-                    self.status = Some((
-                        "PCI passthrough needs an IOMMU, and this host has none enabled".into(),
-                        Color::Red,
-                    ));
-                } else if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
-                    self.open_sub(s);
-                } else if let Kind::Choice(values) = s.kind {
-                    // Moves on from what the directory has; back at the
-                    // inherited value, the directory just inherits it again.
-                    let inherited = self.cfg.inherited(s.key).0;
-                    let now = self.cfg.dircfg.get(s.key).unwrap_or(&inherited);
-                    let i = values.iter().position(|v| v == now).unwrap_or(0);
-                    let next = values[(i + 1) % values.len()];
-                    if next == inherited {
-                        self.cfg.dircfg.remove(s.key);
-                    } else {
-                        self.cfg.dircfg.insert(s.key.to_string(), next.to_string());
+        let len = self.entries().len();
+        if navigate(&mut self.table, len, code) {
+            return None;
+        }
+        let open = matches!(
+            code,
+            KeyCode::Enter | KeyCode::Char('e' | 'l') | KeyCode::Right
+        );
+        let reset = matches!(
+            code,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('r')
+        );
+        match self.selected() {
+            Entry::Agent(menu) if open => self.open_menu(menu),
+            Entry::Secret(_) if open => {
+                self.mode = Mode::Edit(String::new());
+                self.status = None;
+            }
+            // Gone right away: the keys aren't part of the directory's settings.
+            Entry::Secret(secret) if reset => {
+                let home = &self.cfg.home;
+                match secret.remove(home) {
+                    Ok(()) => {
+                        let msg = format!("Removed {}", tilde(&secret.path(home)));
+                        self.status = Some((msg, Color::Reset));
                     }
-                    self.dirty = true;
-                    self.status = None;
-                } else {
-                    self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
-                    self.status = None;
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => self.status = Some((format!("Could not remove it: {e}"), Color::Red)),
                 }
             }
-            KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('r') => {
+            Entry::Setting(s) if open => self.open_setting(s),
+            Entry::Setting(s) if reset => {
                 if self.cfg.dircfg.remove(s.key).is_some() {
                     self.dirty = true;
                     self.status = Some((format!("{} reset to the default", s.label), Color::Reset));
                 }
             }
+            _ => return self.on_global_key(code),
+        }
+        None
+    }
+
+    /// Enter on a setting: edit it, cycle through its words, or open its
+    /// submenu.
+    fn open_setting(&mut self, s: &'static Setting) {
+        if s.kind == Kind::Devices && !self.iommu && self.cfg.effective(s.key).0.is_empty() {
+            self.status = Some((
+                "PCI passthrough needs an IOMMU, and this host has none enabled".into(),
+                Color::Red,
+            ));
+        } else if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
+            self.open_sub(s);
+        } else if let Kind::Choice(values) = s.kind {
+            // Moves on from what the directory has; back at the inherited
+            // value, the directory just inherits it again.
+            let inherited = self.cfg.inherited(s.key).0;
+            let now = self.cfg.dircfg.get(s.key).unwrap_or(&inherited);
+            let i = values.iter().position(|v| v == now).unwrap_or(0);
+            let next = values[(i + 1) % values.len()];
+            if next == inherited {
+                self.cfg.dircfg.remove(s.key);
+            } else {
+                self.cfg.dircfg.insert(s.key.to_string(), next.to_string());
+            }
+            self.dirty = true;
+            self.status = None;
+        } else {
+            self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
+            self.status = None;
+        }
+    }
+
+    /// Keys that work on any row.
+    fn on_global_key(&mut self, code: KeyCode) -> Option<Outcome> {
+        match code {
             KeyCode::Char('s') => {
                 self.save();
             }
@@ -772,6 +865,9 @@ impl App {
                 } else if self.save() {
                     return Some(Outcome::Boot);
                 }
+            }
+            KeyCode::Char('q' | 'h') | KeyCode::Esc | KeyCode::Left if self.menu.is_some() => {
+                self.close_menu();
             }
             KeyCode::Char('q') | KeyCode::Esc => {
                 if !self.dirty {
@@ -785,6 +881,7 @@ impl App {
     }
 
     fn on_edit_key(&mut self, key: KeyEvent) {
+        let entry = self.selected();
         let Mode::Edit(buf) = &mut self.mode else {
             return;
         };
@@ -792,8 +889,33 @@ impl App {
             EditKey::Typing => return,
             EditKey::Cancel => {}
             EditKey::Confirm => {
-                let value = buf.clone();
-                let s = self.selected();
+                let typed = buf.clone();
+                let value = typed.trim().to_string();
+                let s = match entry {
+                    Entry::Setting(s) => s,
+                    // Saved right away; empty keeps what's there.
+                    Entry::Secret(secret) => {
+                        let home = &self.cfg.home;
+                        self.status = if value.is_empty() {
+                            None
+                        } else if value.contains(char::is_whitespace) {
+                            let msg = "That's not a key: it has spaces in it".to_string();
+                            Some((msg, Color::Red))
+                        } else {
+                            Some(match secret.save(home, &value) {
+                                Ok(()) => {
+                                    let msg = format!("Saved to {}", tilde(&secret.path(home)));
+                                    (msg, Color::Green)
+                                }
+                                Err(e) => (format!("Could not save it: {e}"), Color::Red),
+                            })
+                        };
+                        self.mode = Mode::List;
+                        return;
+                    }
+                    Entry::Agent(_) => return,
+                };
+                let value = typed;
                 if value.is_empty() {
                     self.dirty |= self.cfg.dircfg.remove(s.key).is_some();
                 } else if let Err(why) = s.check(&value) {
@@ -818,7 +940,12 @@ impl App {
         None
     }
 
-    fn source_text(&self, s: &Setting) -> Span<'static> {
+    fn source_text(&self, entry: Entry) -> Span<'static> {
+        let s = match entry {
+            Entry::Setting(s) => s,
+            Entry::Secret(_) => return "all directories".dim(),
+            Entry::Agent(_) => return Span::raw(""),
+        };
         match self.cfg.effective(s.key).1 {
             Source::Dir => Span::raw(""),
             Source::Default => "default".dim(),
@@ -828,51 +955,83 @@ impl App {
     }
 
     /// The value column, at most `max` wide (lists are shortened with …).
-    fn value_line(&self, index: usize, s: &Setting, max: usize) -> Line<'static> {
+    fn value_line(&self, index: usize, entry: Entry, max: usize) -> Line<'static> {
+        let editing = match &self.mode {
+            Mode::Edit(buf) if self.table.selected() == Some(index) => Some(buf),
+            _ => None,
+        };
+        let s = match entry {
+            Entry::Setting(s) => s,
+            // Not shown while typed.
+            Entry::Secret(_) if editing.is_some() => {
+                let dots = "•".repeat(editing.unwrap().chars().count().min(max));
+                return editor(&dots, "paste it, empty keeps it as it is".into());
+            }
+            Entry::Secret(secret) if secret.is_set(&self.cfg.home) => {
+                return Line::from("set".bold());
+            }
+            Entry::Secret(_) => return Line::from("not set".dim()),
+            Entry::Agent(menu) => {
+                let set: Vec<&str> = menu
+                    .secrets
+                    .iter()
+                    .filter(|s| s.is_set(&self.cfg.home))
+                    .map(|s| s.short)
+                    .collect();
+                return Line::from(if set.is_empty() {
+                    "no key ▸".dim()
+                } else {
+                    format!("{} ▸", set.join(", ")).dim()
+                });
+            }
+        };
         let (value, source) = self.cfg.effective(s.key);
-        match &self.mode {
-            Mode::Edit(buf) if self.table.selected() == Some(index) => editor(
+        if let Some(buf) = editing {
+            return editor(
                 buf,
                 format!("default {}", s.display(&self.cfg.inherited(s.key).0)),
-            ),
-            _ if s.kind == Kind::Devices && !self.iommu && value.is_empty() => {
-                Line::from("unavailable (no IOMMU)".dim())
-            }
-            _ => {
-                let mut shown = s.display(&value);
-                let more = if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
-                    " ▸"
-                } else {
-                    ""
-                };
-                let room = max.saturating_sub(more.chars().count());
-                if shown.chars().count() > room {
-                    shown = shown
-                        .chars()
-                        .take(room.saturating_sub(1))
-                        .collect::<String>()
-                        + "…";
-                }
-                shown += more;
-                match source {
-                    Source::Dir => Line::from(shown.bold()),
-                    Source::Env(_) => Line::from(shown.yellow()),
-                    _ => Line::from(shown.dim()),
-                }
-            }
+            );
+        }
+        if s.kind == Kind::Devices && !self.iommu && value.is_empty() {
+            return Line::from("unavailable (no IOMMU)".dim());
+        }
+        let mut shown = s.display(&value);
+        let more = if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
+            " ▸"
+        } else {
+            ""
+        };
+        let room = max.saturating_sub(more.chars().count());
+        if shown.chars().count() > room {
+            shown = shown
+                .chars()
+                .take(room.saturating_sub(1))
+                .collect::<String>()
+                + "…";
+        }
+        shown += more;
+        match source {
+            Source::Dir => Line::from(shown.bold()),
+            Source::Env(_) => Line::from(shown.yellow()),
+            _ => Line::from(shown.dim()),
         }
     }
 
-    fn row(&self, s: &Setting, value: Line<'static>) -> Row<'static> {
-        let sudo = if s.sudo {
+    fn row(&self, entry: Entry, value: Line<'static>) -> Row<'static> {
+        let (label, sudo) = match entry {
+            Entry::Setting(s) => (s.label, s.sudo),
+            Entry::Agent(menu) => (menu.label, false),
+            Entry::Secret(secret) => (secret.label, false),
+        };
+        let sudo = if sudo {
             " sudo ".black().on_yellow()
         } else {
             Span::raw("")
         };
         Row::new(vec![
-            Line::from(s.label),
+            Line::from(label),
             value,
-            Line::from(self.source_text(s)),
+            Line::from(self.source_text(entry)),
             Line::from(sudo),
         ])
     }
@@ -887,7 +1046,41 @@ impl App {
                 ));
                 return Text::from(lines);
             }
-            _ => self.selected(),
+            _ => match self.selected() {
+                Entry::Setting(s) => s,
+                Entry::Agent(menu) => {
+                    let keys: Vec<&str> = menu.secrets.iter().map(|s| s.label).collect();
+                    return Text::from(vec![
+                        Line::from(format!(
+                            "{}: its keys ({}), and how it runs in the VM.",
+                            menu.label,
+                            keys.join(", ")
+                        )),
+                        Line::from(
+                            "The keys are the same for every directory; the rest is set \
+                             like the other settings."
+                                .dim(),
+                        ),
+                    ]);
+                }
+                Entry::Secret(secret) => {
+                    let path = tilde(&secret.path(&self.cfg.home));
+                    let mut lines = vec![
+                        Line::from(format!("{}.", capitalized(secret.help))),
+                        Line::from(
+                            format!(
+                                "Kept in {path}, only readable by you, for every directory. \
+                                 Changes are saved right away."
+                            )
+                            .dim(),
+                        ),
+                    ];
+                    if secret.is_set(&self.cfg.home) {
+                        lines.push(Line::from("⌫ removes it.".dim()));
+                    }
+                    return Text::from(lines);
+                }
+            },
         };
         let (default, from) = self.cfg.inherited(s.key);
         let from = if from == Source::Global {
@@ -967,9 +1160,17 @@ impl App {
         let rows = match &self.mode {
             Mode::Sub(sub) => sub.entries.len().max(1) + usize::from(sub.edit.is_some()) + 1,
             Mode::Pci(sub) => sub.items.len().max(1) + 1,
-            _ => SETTINGS.len(),
+            _ => self.entries().len(),
         } as u16;
-        let help_height = help.lines.len() as u16 + 3;
+        // Lines as wrapped inside the borders and padding (roughly: words wrap
+        // early, hence one line to spare).
+        let inner = usize::from(f.area().width.saturating_sub(4)).max(1);
+        let wrapped: usize = help
+            .lines
+            .iter()
+            .map(|l| l.width().max(1).div_ceil(inner))
+            .sum();
+        let help_height = wrapped as u16 + 3;
         // Long lists scroll rather than push the rest off the screen.
         let rows = rows.min(f.area().height.saturating_sub(help_height + 4).max(2));
         let [table_area, help_area, _, status_area, keys_area] = Layout::vertical([
@@ -992,6 +1193,8 @@ impl App {
         };
         if let Some(setting) = sub_setting {
             title.push(format!("› {} ", setting.label).bold());
+        } else if let Some(menu) = self.menu {
+            title.push(format!("› {} ", menu.label).bold());
         }
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -1061,17 +1264,18 @@ impl App {
             .highlight_symbol(" ▸ ");
             f.render_stateful_widget(table, table_area, &mut sub.table);
         } else {
-            let source_width = SETTINGS
+            let entries = self.entries();
+            let source_width = entries
                 .iter()
-                .map(|s| self.source_text(s).width())
+                .map(|&e| self.source_text(e).width())
                 .max()
                 .unwrap_or(0) as u16;
             // Borders, highlight symbol, label and sudo columns, column gaps.
             let room = table_area
                 .width
                 .saturating_sub(2 + 3 + 18 + 6 + 3 + source_width);
-            let values: Vec<Line> = (0..SETTINGS.len())
-                .map(|i| self.value_line(i, &SETTINGS[i], usize::from(room).min(48)))
+            let values: Vec<Line> = (0..entries.len())
+                .map(|i| self.value_line(i, entries[i], usize::from(room).min(48)))
                 .collect();
             // Values as wide as needed (within reason), sources right after.
             let value_width = values
@@ -1083,7 +1287,7 @@ impl App {
             let rows: Vec<Row> = values
                 .into_iter()
                 .enumerate()
-                .map(|(i, v)| self.row(&SETTINGS[i], v))
+                .map(|(i, v)| self.row(entries[i], v))
                 .collect();
             let table = Table::new(
                 rows,
@@ -1115,6 +1319,15 @@ impl App {
         }
 
         let hints: &[(&str, &str)] = match &self.mode {
+            Mode::List if self.menu.is_some() => &[
+                ("↑↓", "move"),
+                ("⏎", "edit"),
+                ("⌫", "reset"),
+                ("s", "save"),
+                ("b", "save & boot"),
+                ("c", "commands"),
+                ("esc", "back"),
+            ],
             Mode::List => &[
                 ("↑↓", "move"),
                 ("⏎", "edit"),
