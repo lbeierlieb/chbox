@@ -4,9 +4,11 @@
 mod menu;
 
 use std::io::IsTerminal;
+use std::path::Path;
 use std::process::ExitCode;
 
-use chbox_config::config::{self, Config, SETTINGS};
+use chbox_config::config::{self, Config, Kind, SETTINGS};
+use chbox_config::pci;
 
 /// `menu`: the user chose to quit instead of booting.
 const EXIT_QUIT: u8 = 3;
@@ -62,7 +64,23 @@ fn run() -> Result<ExitCode, String> {
             print_warnings(&c);
             c.check_combination()?;
             for s in SETTINGS {
-                println!("{}={}", s.key, s.resolved(&c.effective(s.key).0));
+                let mut value = s.resolved(&c.effective(s.key).0);
+                if s.kind == Kind::Devices && !value.is_empty() {
+                    let sys = Path::new("/sys");
+                    if pci::iommu_available(sys) {
+                        let addrs: Vec<String> = value.split(' ').map(String::from).collect();
+                        pci::check_passthrough(&addrs, &pci::devices(sys))?;
+                    } else {
+                        // Not fatal: the same settings may be used on hosts
+                        // without one.
+                        eprintln!(
+                            "chbox: warning: this host has no IOMMU enabled, \
+                             booting without the PCI devices"
+                        );
+                        value.clear();
+                    }
+                }
+                println!("{}={value}", s.key);
             }
         }
         // Exits 0 to boot, EXIT_QUIT to quit. With --first-run, only shows

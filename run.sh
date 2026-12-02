@@ -43,6 +43,13 @@ table ip chbox {
 }
 NFT
 
+  device_args=()
+  # shellcheck disable=SC2086 # space-separated addresses
+  for addr in $CHBOX_PCI_DEVICES; do
+    device_args+=(path="/sys/bus/pci/devices/$addr/")
+  done
+  [ ${#device_args[@]} -eq 0 ] || device_args=(--device "${device_args[@]}")
+
   # Dies with pasta, so the VM never outlives the launcher.
   exec setpriv --pdeathsig KILL cloud-hypervisor \
     --kernel "$KERNEL" \
@@ -55,6 +62,7 @@ NFT
       tag=nixlog,socket="$CHBOX_RUNDIR/sock/log.sock" \
     --net tap=tap0 \
     --vsock cid=3,socket="$CHBOX_RUNDIR/sock/vsock.sock" \
+    "${device_args[@]}" \
     --console tty \
     --serial off
 fi
@@ -107,6 +115,8 @@ CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]}
 # Each is ADDR/HOSTPORT:VMPORT.
 read -ra forward_to_vm <<< "${cfg[FORWARD_TO_VM]}"
 read -ra forward_to_host <<< "${cfg[FORWARD_TO_HOST]}"
+# Full PCI addresses, checked against the host (empty without an IOMMU).
+read -ra pci_devices <<< "${cfg[PCI_DEVICES]}"
 
 # The VM has no Nix store of its own: it works on the host's, through the
 # host's daemon (an untrusted client of it, see chbox-relay).
@@ -121,9 +131,12 @@ fi
 
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 cleanup() {
+  # chbox-vfio gives the PCI devices back once nothing has its stdin open.
+  if [ -n "${vfio_in-}" ]; then exec {vfio_in}>&-; fi
   # shellcheck disable=SC2046
   kill $(jobs -p) 2>/dev/null || true
   wait 2>/dev/null || true
+  if [ -n "${vfio-}" ]; then wait "$vfio" 2>/dev/null || true; fi
   rm -rf "$rundir"
 }
 trap cleanup EXIT
@@ -135,6 +148,53 @@ trap 'exit 130' INT TERM HUP
 if ! nix-store --add-root "$rundir/gcroot" --indirect --realise \
   "$(dirname "$(dirname "$(realpath "$0")")")" > /dev/null; then
   echo "chbox: warning: could not protect the VM's files from garbage collection" >&2
+fi
+
+# PCI passthrough: the devices must be bound to vfio-pci, their /dev/vfio
+# group nodes ours, and the locked-memory limit must cover all of the VM's
+# memory (plus a margin), as the devices may access any of it at any time.
+# If the host is set up like that, chbox needs no root. Otherwise
+# chbox-vfio does it with sudo, and undoes it when the VM is gone.
+if [ ${#pci_devices[@]} -gt 0 ]; then
+  case $MEMORY in
+    *K) unit=$((1 << 10)) ;;
+    *M) unit=$((1 << 20)) ;;
+    *G) unit=$((1 << 30)) ;;
+  esac
+  memlock=$((${MEMORY%?} * unit + (256 << 20)))
+  memlock_ok() {
+    local kib
+    kib=$(ulimit -l)
+    [ "$kib" = unlimited ] || ((kib * 1024 >= memlock))
+  }
+  # The hard limit may allow it without root.
+  memlock_ok || ulimit -S -l $(((memlock + 1023) / 1024)) 2>/dev/null || true
+  rebind=()
+  ready=yes
+  memlock_ok || ready=
+  for addr in "${pci_devices[@]}"; do
+    dev=/sys/bus/pci/devices/$addr
+    driver="no driver"
+    [ ! -e "$dev/driver" ] || driver=$(basename "$(readlink "$dev/driver")")
+    if [ "$driver" != vfio-pci ]; then
+      rebind+=("chbox: binding ${addr#0000:} to vfio-pci (from $driver) until the VM exits")
+      ready=
+    fi
+    [ -w "/dev/vfio/$(basename "$(readlink "$dev/iommu_group")")" ] || ready=
+  done
+  if [ -z "$ready" ]; then
+    echo "chbox: PCI passthrough needs root (sudo) to set up the devices and memory limit"
+    for line in "${rebind[@]}"; do echo "$line"; done
+    # Children inherit the pipe to its stdin: it only closes, and the helper
+    # only gives the devices back, once all of them (the VM above all) are gone.
+    exec {vfio_in}> >(exec sudo "$VFIO_HELPER" "$$" "$memlock" "${pci_devices[@]}" \
+      > "$rundir/vfio-ready")
+    vfio=$!
+    until [ -s "$rundir/vfio-ready" ]; do
+      kill -0 "$vfio" 2>/dev/null || exit 1
+      sleep 0.05
+    done
+  fi
 fi
 
 # virtiofsd stays outside pasta's namespace: as namespace root it would try to
@@ -319,12 +379,15 @@ for f in "${forward_to_host[@]}"; do
   ports=${f#*/}
   echo "chbox: forwarding port ${ports##*:} in the VM to localhost:${ports%%:*}"
 done
+for addr in "${pci_devices[@]}"; do
+  echo "chbox: passing through PCI device ${addr#0000:}"
+done
 # IPv4 only; pasta forwards no ports and nothing maps to the host. Port
 # forwards go over vsock (above).
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.
-CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY \
+CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY CHBOX_PCI_DEVICES="${pci_devices[*]}" \
 CHBOX_RUNDIR=$rundir CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
   setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4 \
     --map-host-loopback none --dns-forward "$DNS_FWD" \

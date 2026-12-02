@@ -24,10 +24,20 @@
         # Device names for the PCI passthrough menu.
         env.CHBOX_PCI_IDS = "${pkgs.hwdata}/share/hwdata/pci.ids";
       };
+
+      # The root helper for PCI passthrough, run with sudo.
+      chbox-vfio = pkgs.writeShellApplication {
+        name = "chbox-vfio";
+        runtimeInputs = with pkgs; [
+          coreutils
+          util-linux
+        ];
+        text = builtins.readFile ./vfio.sh;
+      };
     in
     {
       packages.${system} = {
-        inherit chbox-config;
+        inherit chbox-config chbox-vfio;
         default = pkgs.writeShellApplication {
           name = "chbox";
           runtimeInputs =
@@ -55,6 +65,7 @@
             KERNEL=${cfg.boot.kernelPackages.kernel.dev}/vmlinux
             INITRD=${cfg.system.build.initialRamdisk}/${cfg.system.boot.loader.initrdFile}
             TOPLEVEL=${cfg.system.build.toplevel}
+            VFIO_HELPER=${chbox-vfio}/bin/chbox-vfio
           ''
           + builtins.readFile ./run.sh;
         };

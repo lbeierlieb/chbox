@@ -102,6 +102,13 @@ impl PciSub {
     /// only go to the VM together.
     fn toggle(&mut self) {
         let addrs: Vec<String> = match self.current() {
+            // Outside the IOMMU's reach: it can't go to the VM (the help
+            // says so). Only taking it out of the list is allowed.
+            Some(Item::Host(i))
+                if self.all[*i].group.is_none() && !self.selected.contains(&self.all[*i].addr) =>
+            {
+                return;
+            }
             Some(Item::Host(i)) => pci::group_of(&self.all[*i], &self.all)
                 .iter()
                 .map(|d| d.addr.clone())
@@ -157,7 +164,7 @@ impl PciSub {
                             Some(drv) => drv.to_string().into(),
                             None => "none".dim(),
                         };
-                        let group = d.group.map_or(String::new(), |g| g.to_string());
+                        let group = d.group.map_or("—".to_string(), |g| g.to_string());
                         (&d.addr, group, Line::from(device), driver)
                     }
                     Item::Absent(addr) => {
@@ -208,6 +215,12 @@ impl PciSub {
                 d.group.unwrap_or_default(),
                 others.join(", ")
             )));
+        }
+        if d.group.is_none() {
+            lines.push(Line::from(
+                "In no IOMMU group: it can't be passed through.".red(),
+            ));
+            return lines;
         }
         lines.push(Line::from(match d.driver.as_deref() {
             Some("vfio-pci") => "Bound to vfio-pci already: the host doesn't use it.".dim(),
@@ -762,7 +775,10 @@ impl App {
         }
         if s.sudo {
             lines.push(Line::from(
-                "Enabling this makes chbox ask for sudo at boot.".yellow(),
+                "Enabling this makes chbox ask for sudo at boot, unless the host is set up \
+                 for it already (devices bound to vfio-pci, their /dev/vfio nodes yours, \
+                 a high enough locked-memory limit)."
+                    .yellow(),
             ));
         }
         Text::from(lines)
