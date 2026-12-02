@@ -10,6 +10,8 @@ use std::net::Ipv4Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::pci;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A positive integer.
@@ -18,6 +20,8 @@ pub enum Kind {
     Size,
     /// A comma-separated list of port forwards, see `Forward`.
     Forwards(Dir),
+    /// A comma-separated list of host PCI addresses, see `pci`.
+    Devices,
 }
 
 /// Which way port forwards go.
@@ -42,6 +46,7 @@ impl Kind {
                 matches!(v.as_bytes().last(), Some(b'K' | b'M' | b'G')) && count(&v[..v.len() - 1])
             }
             Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
+            Kind::Devices => pci::parse_addrs(v).is_ok(),
         }
     }
 }
@@ -196,6 +201,15 @@ pub const SETTINGS: &[Setting] = &[
         kind: Kind::Forwards(Dir::ToHost),
         sudo: false,
     },
+    Setting {
+        key: "PCI_DEVICES",
+        label: "PCI devices",
+        help: "host PCI devices passed through to the VM with vfio-pci, \
+               e.g. 01:00.0. The host can't use them while the VM runs",
+        default: "",
+        kind: Kind::Devices,
+        sudo: true,
+    },
 ];
 
 pub fn setting(key: &str) -> Option<&'static Setting> {
@@ -207,6 +221,7 @@ impl Setting {
     pub fn check(&self, v: &str) -> Result<(), String> {
         match self.kind {
             Kind::Forwards(dir) => parse_forwards(v, dir).map(|_| ()),
+            Kind::Devices => pci::parse_addrs(v).map(|_| ()),
             kind if kind.valid(v) => Ok(()),
             _ => Err(self.help.to_string()),
         }
@@ -216,6 +231,7 @@ impl Setting {
     pub fn resolved(&self, v: &str) -> String {
         match self.kind {
             Kind::Forwards(dir) => join_forwards(&parse_forwards(v, dir).unwrap_or_default(), true),
+            Kind::Devices => pci::parse_addrs(v).unwrap_or_default().join(" "),
             _ => v.to_string(),
         }
     }
@@ -223,9 +239,14 @@ impl Setting {
     /// `v` (valid) for display.
     pub fn display(&self, v: &str) -> String {
         match self.kind {
-            Kind::Forwards(_) if v.trim().is_empty() => "none".to_string(),
+            Kind::Forwards(_) | Kind::Devices if v.trim().is_empty() => "none".to_string(),
             Kind::Forwards(dir) => {
                 join_forwards(&parse_forwards(v, dir).unwrap_or_default(), false)
+            }
+            Kind::Devices => {
+                let list = pci::parse_addrs(v).unwrap_or_default();
+                let short: Vec<&str> = list.iter().map(|a| pci::short_addr(a)).collect();
+                short.join(", ")
             }
             _ => v.to_string(),
         }
@@ -657,6 +678,25 @@ mod tests {
             setting("FORWARD_TO_HOST").unwrap().resolved("5432"),
             "127.0.0.1/5432:5432"
         );
+    }
+
+    #[test]
+    fn devices() {
+        let s = setting("PCI_DEVICES").unwrap();
+        assert!(s.check("01:00.0, 0000:01:00.1").is_ok());
+        assert_eq!(
+            s.check("01:00.0,1:0.0").unwrap_err(),
+            "\"1:0.0\" is not a PCI address like 0000:01:00.0"
+        );
+        assert_eq!(
+            s.resolved("01:00.0, 0000:01:00.1"),
+            "0000:01:00.0 0000:01:00.1"
+        );
+        assert_eq!(
+            s.display("0000:01:00.0,0001:02:00.0"),
+            "01:00.0, 0001:02:00.0"
+        );
+        assert_eq!(s.display(""), "none");
     }
 
     #[test]

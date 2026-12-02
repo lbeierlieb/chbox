@@ -21,6 +21,8 @@
         version = "0.1.0";
         src = ./chbox-config;
         cargoLock.lockFile = ./chbox-config/Cargo.lock;
+        # Device names for the PCI passthrough menu.
+        env.CHBOX_PCI_IDS = "${pkgs.hwdata}/share/hwdata/pci.ids";
       };
     in
     {

@@ -1,7 +1,8 @@
 //! The settings menu. Edits the directory's own settings; each row shows the
 //! effective value and, if it isn't set for this directory, where it comes from.
-//! List settings (port forwards) open a submenu.
+//! List settings (port forwards, PCI devices) open a submenu.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -18,6 +19,7 @@ use chbox_config::config::{
     Config, Dir, Forward, Kind, SETTINGS, Setting, Source, check_forwards, join_forwards,
     parse_forwards,
 };
+use chbox_config::pci::{self, Device, Names};
 
 pub enum Outcome {
     Boot,
@@ -30,7 +32,28 @@ enum Mode {
     Edit(String),
     /// The submenu of a list setting.
     Sub(Sub),
+    /// The submenu of PCI devices.
+    Pci(PciSub),
     ConfirmQuit,
+}
+
+/// A row of the PCI submenu.
+enum Item {
+    /// Index into `PciSub::all`.
+    Host(usize),
+    /// A configured address that isn't a device the VM can get here.
+    Absent(String),
+}
+
+struct PciSub {
+    setting: &'static Setting,
+    /// All of the host's devices, bridges too.
+    all: Vec<Device>,
+    items: Vec<Item>,
+    selected: BTreeSet<String>,
+    names: Names,
+    table: TableState,
+    changed: bool,
 }
 
 struct Sub {
@@ -43,7 +66,167 @@ struct Sub {
     changed: bool,
 }
 
+impl PciSub {
+    fn new(setting: &'static Setting, value: &str) -> Self {
+        let all = pci::devices(Path::new("/sys"));
+        let selected: BTreeSet<String> = pci::parse_addrs(value)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // Bridges stay with the host: they aren't offered.
+        let mut items: Vec<Item> = (0..all.len())
+            .filter(|&i| !all[i].is_bridge())
+            .map(Item::Host)
+            .collect();
+        for addr in &selected {
+            if !all.iter().any(|d| &d.addr == addr && !d.is_bridge()) {
+                items.push(Item::Absent(addr.clone()));
+            }
+        }
+        PciSub {
+            setting,
+            all,
+            items,
+            selected,
+            names: Names::load(),
+            table: TableState::default().with_selected(0),
+            changed: false,
+        }
+    }
+
+    fn current(&self) -> Option<&Item> {
+        self.items.get(self.table.selected()?)
+    }
+
+    /// Selects or unselects the device and the rest of its IOMMU group: they
+    /// only go to the VM together.
+    fn toggle(&mut self) {
+        let addrs: Vec<String> = match self.current() {
+            Some(Item::Host(i)) => pci::group_of(&self.all[*i], &self.all)
+                .iter()
+                .map(|d| d.addr.clone())
+                .collect(),
+            Some(Item::Absent(addr)) => vec![addr.clone()],
+            None => return,
+        };
+        let on = !self.selected.contains(&addrs[0]);
+        for addr in addrs {
+            if on {
+                self.selected.insert(addr);
+            } else {
+                self.selected.remove(&addr);
+            }
+        }
+        self.changed = true;
+    }
+
+    fn on_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            code if navigate(&mut self.table, self.items.len(), code) => {}
+            KeyCode::Char(' ' | 'x') | KeyCode::Enter => self.toggle(),
+            KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left => return false,
+            _ => {}
+        }
+        true
+    }
+
+    fn rows(&self) -> Vec<Row<'static>> {
+        if self.items.is_empty() {
+            return vec![Row::new(vec![
+                Line::from(""),
+                Line::from(""),
+                Line::from(""),
+                Line::from("no PCI devices found".dim()),
+            ])];
+        }
+        self.items
+            .iter()
+            .map(|item| {
+                let (addr, group, device, driver) = match item {
+                    Item::Host(i) => {
+                        let d = &self.all[*i];
+                        let mut device = vec![
+                            format!("{}: ", self.names.class(d)).dim(),
+                            self.names.name(d).into(),
+                        ];
+                        if d.boot_vga {
+                            device.push(" (host display)".red());
+                        }
+                        let driver = match d.driver.as_deref() {
+                            Some("vfio-pci") => "vfio-pci".green(),
+                            Some(drv) => drv.to_string().into(),
+                            None => "none".dim(),
+                        };
+                        let group = d.group.map_or(String::new(), |g| g.to_string());
+                        (&d.addr, group, Line::from(device), driver)
+                    }
+                    Item::Absent(addr) => {
+                        let why = if self.all.iter().any(|d| &d.addr == addr) {
+                            "a bridge, stays with the host"
+                        } else {
+                            "not on this host"
+                        };
+                        (addr, String::new(), Line::from(why.red()), "".into())
+                    }
+                };
+                let mark = if self.selected.contains(addr.as_str()) {
+                    "[x]".bold().green()
+                } else {
+                    "[ ]".dim()
+                };
+                Row::new(vec![
+                    Line::from(mark),
+                    Line::from(pci::short_addr(addr).to_string()),
+                    Line::from(group.dim()),
+                    device,
+                    Line::from(driver),
+                ])
+            })
+            .collect()
+    }
+
+    /// What to know about the selected device.
+    fn help(&self) -> Vec<Line<'static>> {
+        let Some(Item::Host(i)) = self.current() else {
+            return Vec::new();
+        };
+        let d = &self.all[*i];
+        let mut lines = vec![Line::from(format!(
+            "{} {}: {}",
+            pci::short_addr(&d.addr),
+            self.names.class(d),
+            self.names.name(d)
+        ))];
+        let others: Vec<String> = pci::group_of(d, &self.all)
+            .iter()
+            .filter(|o| o.addr != d.addr)
+            .map(|o| format!("{} ({})", pci::short_addr(&o.addr), self.names.class(o)))
+            .collect();
+        if !others.is_empty() {
+            lines.push(Line::from(format!(
+                "Shares IOMMU group {} with {}: they go to the VM together.",
+                d.group.unwrap_or_default(),
+                others.join(", ")
+            )));
+        }
+        lines.push(Line::from(match d.driver.as_deref() {
+            Some("vfio-pci") => "Bound to vfio-pci already: the host doesn't use it.".dim(),
+            Some(drv) => {
+                format!("The host uses it now (driver {drv}): it can't while the VM runs.").yellow()
+            }
+            None => "No host driver uses it.".dim(),
+        }));
+        if d.boot_vga {
+            lines.push(Line::from(
+                "The host's display runs on it: the screen goes dark while the VM runs.".red(),
+            ));
+        }
+        lines
+    }
+}
+
 struct App {
+    iommu: bool,
     cfg: Config,
     table: TableState,
     mode: Mode,
@@ -282,6 +465,7 @@ impl App {
             )),
         };
         App {
+            iommu: pci::iommu_available(Path::new("/sys")),
             cfg,
             table: TableState::default().with_selected(0),
             mode: Mode::List,
@@ -338,36 +522,50 @@ impl App {
                     self.close_sub();
                 }
             }
+            Mode::Pci(sub) => {
+                if !sub.on_key(key.code) {
+                    self.close_sub();
+                }
+            }
             Mode::ConfirmQuit => return self.on_confirm_key(key.code),
         }
         None
     }
 
-    fn open_sub(&mut self, setting: &'static Setting, dir: Dir) {
+    fn open_sub(&mut self, setting: &'static Setting) {
         // Starts from what the directory has now, set there or inherited.
         let value = match self.cfg.dircfg.get(setting.key) {
             Some(v) => v.clone(),
             None => self.cfg.inherited(setting.key).0,
         };
-        self.mode = Mode::Sub(Sub {
-            setting,
-            dir,
-            entries: parse_forwards(&value, dir).unwrap_or_default(),
-            table: TableState::default().with_selected(0),
-            edit: None,
-            changed: false,
-        });
+        self.mode = match setting.kind {
+            Kind::Forwards(dir) => Mode::Sub(Sub {
+                setting,
+                dir,
+                entries: parse_forwards(&value, dir).unwrap_or_default(),
+                table: TableState::default().with_selected(0),
+                edit: None,
+                changed: false,
+            }),
+            _ => Mode::Pci(PciSub::new(setting, &value)),
+        };
         self.status = None;
     }
 
     fn close_sub(&mut self) {
-        if let Mode::Sub(sub) = std::mem::replace(&mut self.mode, Mode::List)
-            && sub.changed
-        {
-            let value = join_forwards(&sub.entries, false);
-            self.cfg.dircfg.insert(sub.setting.key.to_string(), value);
-            self.dirty = true;
-        }
+        let (key, value) = match std::mem::replace(&mut self.mode, Mode::List) {
+            Mode::Sub(sub) if sub.changed => (sub.setting.key, join_forwards(&sub.entries, false)),
+            Mode::Pci(sub) if sub.changed => {
+                let short: Vec<&str> = sub.selected.iter().map(|a| pci::short_addr(a)).collect();
+                (sub.setting.key, short.join(", "))
+            }
+            _ => {
+                self.status = None;
+                return;
+            }
+        };
+        self.cfg.dircfg.insert(key.to_string(), value);
+        self.dirty = true;
         self.status = None;
     }
 
@@ -376,8 +574,14 @@ impl App {
         match code {
             code if navigate(&mut self.table, SETTINGS.len(), code) => {}
             KeyCode::Enter | KeyCode::Char('e') | KeyCode::Right | KeyCode::Char('l') => {
-                if let Kind::Forwards(dir) = s.kind {
-                    self.open_sub(s, dir);
+                if s.kind == Kind::Devices && !self.iommu && self.cfg.effective(s.key).0.is_empty()
+                {
+                    self.status = Some((
+                        "PCI passthrough needs an IOMMU, and this host has none enabled".into(),
+                        Color::Red,
+                    ));
+                } else if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
+                    self.open_sub(s);
                 } else {
                     self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
                     self.status = None;
@@ -462,9 +666,12 @@ impl App {
                 buf,
                 format!("default {}", s.display(&self.cfg.inherited(s.key).0)),
             ),
+            _ if s.kind == Kind::Devices && !self.iommu && value.is_empty() => {
+                Line::from("unavailable (no IOMMU)".dim())
+            }
             _ => {
                 let mut shown = s.display(&value);
-                let more = if matches!(s.kind, Kind::Forwards(_)) {
+                let more = if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
                     " ▸"
                 } else {
                     ""
@@ -504,6 +711,13 @@ impl App {
     fn help(&self) -> Text<'static> {
         let s = match &self.mode {
             Mode::Sub(sub) => sub.setting,
+            Mode::Pci(sub) => {
+                let mut lines = sub.help();
+                lines.push(Line::from(
+                    "All of the VM's memory is allocated and locked at boot.".dim(),
+                ));
+                return Text::from(lines);
+            }
             _ => self.selected(),
         };
         let (default, from) = self.cfg.inherited(s.key);
@@ -521,9 +735,20 @@ impl App {
             Kind::Forwards(Dir::ToHost) => {
                 Some("On the host, connections arrive from 127.0.0.1, as if made there.")
             }
+            Kind::Devices => Some(
+                "The devices access the VM's memory directly, so all of it is allocated \
+                 and locked at boot.",
+            ),
             _ => None,
         };
         lines.extend(note.map(|n| Line::from(n.dim())));
+        if s.kind == Kind::Devices && !self.iommu {
+            lines.push(Line::from(
+                "Unavailable: this host has no IOMMU enabled (VT-d or AMD-Vi in the \
+                 firmware, intel_iommu=on on Intel's kernel command line)."
+                    .yellow(),
+            ));
+        }
         lines.push(Line::from(
             format!("Default: {} ({from}).", s.display(&default)).dim(),
         ));
@@ -547,11 +772,15 @@ impl App {
         let help = self.help();
         let rows = match &self.mode {
             Mode::Sub(sub) => sub.entries.len().max(1) + usize::from(sub.edit.is_some()) + 1,
+            Mode::Pci(sub) => sub.items.len().max(1) + 1,
             _ => SETTINGS.len(),
         } as u16;
+        let help_height = help.lines.len() as u16 + 3;
+        // Long lists scroll rather than push the rest off the screen.
+        let rows = rows.min(f.area().height.saturating_sub(help_height + 4).max(2));
         let [table_area, help_area, _, status_area, keys_area] = Layout::vertical([
             Constraint::Length(rows + 2),
-            Constraint::Length(help.lines.len() as u16 + 3),
+            Constraint::Length(help_height),
             Constraint::Fill(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -562,8 +791,11 @@ impl App {
             " chbox ".bold(),
             format!("{} ", tilde(&self.cfg.dir)).into(),
         ];
-        if let Mode::Sub(sub) = &self.mode {
-            title.push(format!("› {} ", sub.setting.label).bold());
+        match &self.mode {
+            Mode::Sub(Sub { setting, .. }) | Mode::Pci(PciSub { setting, .. }) => {
+                title.push(format!("› {} ", setting.label).bold());
+            }
+            _ => {}
         }
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -616,6 +848,22 @@ impl App {
                     f.render_widget(editor(buf, placeholder.to_string()), area);
                 }
             }
+        } else if let Mode::Pci(sub) = &mut self.mode {
+            let table = Table::new(
+                sub.rows(),
+                [
+                    Constraint::Length(3),
+                    Constraint::Length(12),
+                    Constraint::Length(5),
+                    Constraint::Fill(1),
+                    Constraint::Length(14),
+                ],
+            )
+            .header(Row::new(["", "Address", "Group", "Device", "Host driver"]).dim())
+            .block(block)
+            .row_highlight_style(Style::new().bold())
+            .highlight_symbol(" ▸ ");
+            f.render_stateful_widget(table, table_area, &mut sub.table);
         } else {
             let source_width = SETTINGS
                 .iter()
@@ -690,6 +938,7 @@ impl App {
                 ("d", "delete"),
                 ("esc", "back"),
             ],
+            Mode::Pci(_) => &[("↑↓", "move"), ("space", "select"), ("esc", "back")],
             Mode::ConfirmQuit => &[],
         };
         f.render_widget(key_hints(hints), keys_area);
