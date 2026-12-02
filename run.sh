@@ -62,6 +62,24 @@ fi
 # Canonical path: names the config file. protect() compares realpath output
 # against it, and a symlinked $PWD would match nothing.
 cd -P .
+# The VM mounts it at the same path, which must not collide with the guest's
+# own system or with its user's home (/home/dev).
+case $PWD in
+  / | /home | /home/dev | /tmp | /nix | /nix/* | /run | /run/* | /etc | /etc/* | \
+    /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /boot | /boot/* | /usr | /usr/* | \
+    /bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /lib64 | /lib64/*)
+    echo "chbox: error: the VM can't use $PWD as the boxed directory, it has" >&2
+    echo "       its own system there. Run chbox in a project directory." >&2
+    exit 1
+    ;;
+esac
+# virtiofsd finds its shared directory in /proc/self/mountinfo, which escapes
+# these characters, and it doesn't undo that: it would fail to start.
+if [[ $PWD == *[[:space:]\\]* ]]; then
+  echo "chbox: error: virtiofsd can't share a directory whose path contains" >&2
+  echo "       whitespace or a backslash: $PWD" >&2
+  exit 1
+fi
 
 # Settings live in chbox-config: per-directory files, the menu, validation.
 menu_args=(--first-run) # the menu only the first time in a directory
@@ -221,6 +239,7 @@ else
 fi
 git config --get user.name > "$rundir/guest/git-name" || true
 git config --get user.email > "$rundir/guest/git-email" || true
+printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.
 for f in "${forward_to_vm[@]}"; do
