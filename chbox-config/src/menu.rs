@@ -19,7 +19,7 @@ use chbox_config::config::{
     Config, Dir, Forward, Kind, SETTINGS, Setting, Source, check_forwards, join_forwards,
     parse_forwards,
 };
-use chbox_config::pci::{self, Device, Names};
+use chbox_config::pci::{self, Device, Names, UsbDevice};
 
 pub enum Outcome {
     Boot,
@@ -33,7 +33,7 @@ enum Mode {
     /// The submenu of a list setting.
     Sub(Sub),
     /// The submenu of PCI devices.
-    Pci(PciSub),
+    Pci(Box<PciSub>),
     ConfirmQuit,
 }
 
@@ -52,6 +52,9 @@ struct PciSub {
     items: Vec<Item>,
     selected: BTreeSet<String>,
     names: Names,
+    /// The USB devices on each of `all` (USB controllers have some).
+    usb: Vec<Vec<UsbDevice>>,
+    usb_names: Names,
     table: TableState,
     changed: bool,
 }
@@ -68,7 +71,9 @@ struct Sub {
 
 impl PciSub {
     fn new(setting: &'static Setting, value: &str) -> Self {
-        let all = pci::devices(Path::new("/sys"));
+        let sys = Path::new("/sys");
+        let all = pci::devices(sys);
+        let usb = all.iter().map(|d| pci::usb_devices(sys, &d.addr)).collect();
         let selected: BTreeSet<String> = pci::parse_addrs(value)
             .unwrap_or_default()
             .into_iter()
@@ -88,7 +93,9 @@ impl PciSub {
             all,
             items,
             selected,
-            names: Names::load(),
+            names: Names::pci(),
+            usb,
+            usb_names: Names::usb(),
             table: TableState::default().with_selected(0),
             changed: false,
         }
@@ -233,6 +240,15 @@ impl PciSub {
             lines.push(Line::from(
                 "The host's display runs on it: the screen goes dark while the VM runs.".red(),
             ));
+        }
+        // What the VM gets along with a USB controller, and the host loses.
+        if !self.usb[*i].is_empty() {
+            lines.push(Line::from("USB devices on it:"));
+            for u in &self.usb[*i] {
+                lines.push(Line::from(
+                    format!("  {}", self.usb_names.usb_line(u)).bold(),
+                ));
+            }
         }
         lines
     }
@@ -560,7 +576,7 @@ impl App {
                 edit: None,
                 changed: false,
             }),
-            _ => Mode::Pci(PciSub::new(setting, &value)),
+            _ => Mode::Pci(Box::new(PciSub::new(setting, &value))),
         };
         self.status = None;
     }
@@ -807,11 +823,13 @@ impl App {
             " chbox ".bold(),
             format!("{} ", tilde(&self.cfg.dir)).into(),
         ];
-        match &self.mode {
-            Mode::Sub(Sub { setting, .. }) | Mode::Pci(PciSub { setting, .. }) => {
-                title.push(format!("› {} ", setting.label).bold());
-            }
-            _ => {}
+        let sub_setting = match &self.mode {
+            Mode::Sub(sub) => Some(sub.setting),
+            Mode::Pci(sub) => Some(sub.setting),
+            _ => None,
+        };
+        if let Some(setting) = sub_setting {
+            title.push(format!("› {} ", setting.label).bold());
         }
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
