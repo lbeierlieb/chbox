@@ -166,6 +166,8 @@ pub struct Setting {
     pub kind: Kind,
     /// Enabling it makes chbox use sudo; the menu marks it.
     pub sudo: bool,
+    /// The agent (its command) whose submenu has it, instead of the main list.
+    pub agent: Option<&'static str>,
 }
 
 pub const ON_OFF: &[&str] = &["on", "off"];
@@ -183,6 +185,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "claude",
         kind: Kind::Choice(AGENTS),
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "CPUS",
@@ -191,6 +194,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "4",
         kind: Kind::Count,
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "MEMORY",
@@ -199,6 +203,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "8G",
         kind: Kind::Size,
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "NESTED",
@@ -208,6 +213,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "on",
         kind: Kind::Choice(ON_OFF),
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "FORWARD_TO_VM",
@@ -217,6 +223,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Forwards(Dir::ToVm),
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "FORWARD_TO_HOST",
@@ -227,6 +234,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Forwards(Dir::ToHost),
         sudo: false,
+        agent: None,
     },
     Setting {
         key: "PCI_DEVICES",
@@ -236,6 +244,129 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Devices,
         sudo: true,
+        agent: None,
+    },
+    note("CLAUDE_NOTE", "claude"),
+    prompts("CLAUDE_PROMPTS", "claude"),
+    note("CODEX_NOTE", "codex"),
+    prompts("CODEX_PROMPTS", "codex"),
+    note("OPENCODE_NOTE", "opencode"),
+    prompts("OPENCODE_PROMPTS", "opencode"),
+];
+
+const fn note(key: &'static str, agent: &'static str) -> Setting {
+    Setting {
+        key,
+        label: "Sandbox note",
+        help: "on or off: whether the agent gets instructions about the VM: that the \
+               Nix store and builds are the host's, how to get logs and debug NixOS \
+               tests, not to collect garbage",
+        default: "on",
+        kind: Kind::Choice(ON_OFF),
+        sudo: false,
+        agent: Some(agent),
+    }
+}
+
+const fn prompts(key: &'static str, agent: &'static str) -> Setting {
+    Setting {
+        key,
+        label: "Permission prompts",
+        help: "skip or ask: whether the agent asks before running commands and \
+               editing files. The VM is the sandbox, so it skips them by default",
+        default: "skip",
+        kind: Kind::Choice(&["skip", "ask"]),
+        sudo: false,
+        agent: Some(agent),
+    }
+}
+
+/// A key or token for the agents, the same for every directory: a file of
+/// its own in the config home, only readable by the user.
+pub struct Secret {
+    pub file: &'static str,
+    pub label: &'static str,
+    /// For the summary in the main list.
+    pub short: &'static str,
+    pub help: &'static str,
+}
+
+pub const CLAUDE_TOKEN: Secret = Secret {
+    file: "claude-token",
+    label: "Claude token",
+    short: "token",
+    help: "a long-lived login for your Claude subscription, from 'claude \
+           setup-token' (on the host or in the VM). Without one, log in in the VM, \
+           once per directory",
+};
+pub const ANTHROPIC_KEY: Secret = Secret {
+    file: "anthropic-api-key",
+    label: "Anthropic API key",
+    short: "Anthropic key",
+    help: "an API key from console.anthropic.com, billed per use. Claude Code \
+           uses it if there's no Claude token. Also used by opencode",
+};
+pub const OPENAI_KEY: Secret = Secret {
+    file: "openai-api-key",
+    label: "OpenAI API key",
+    short: "OpenAI key",
+    help: "an API key from platform.openai.com, billed per use. Without one, log \
+           in to Codex in the VM (e.g. with ChatGPT), once per directory. Also used \
+           by opencode",
+};
+
+impl Secret {
+    pub fn path(&self, home: &Path) -> PathBuf {
+        home.join(self.file)
+    }
+
+    pub fn is_set(&self, home: &Path) -> bool {
+        fs::metadata(self.path(home)).is_ok_and(|m| m.len() > 0)
+    }
+
+    pub fn save(&self, home: &Path, value: &str) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::create_dir_all(home)?;
+        let path = self.path(home);
+        let tmp = path.with_extension("tmp");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(f, "{}", value.trim())?;
+        fs::rename(&tmp, &path)
+    }
+
+    pub fn remove(&self, home: &Path) -> io::Result<()> {
+        fs::remove_file(self.path(home))
+    }
+}
+
+/// An agent's submenu: its keys, and the settings for it.
+pub struct AgentMenu {
+    pub agent: &'static str,
+    pub label: &'static str,
+    pub secrets: &'static [&'static Secret],
+}
+
+pub const AGENT_MENUS: &[AgentMenu] = &[
+    AgentMenu {
+        agent: "claude",
+        label: "Claude Code",
+        secrets: &[&CLAUDE_TOKEN, &ANTHROPIC_KEY],
+    },
+    AgentMenu {
+        agent: "codex",
+        label: "Codex",
+        secrets: &[&OPENAI_KEY],
+    },
+    AgentMenu {
+        agent: "opencode",
+        label: "opencode",
+        secrets: &[&ANTHROPIC_KEY, &OPENAI_KEY],
     },
 ];
 
@@ -412,6 +543,8 @@ pub struct Config {
     pub global_path: PathBuf,
     pub dir_path: PathBuf,
     pub state_path: PathBuf,
+    /// The config home, e.g. ~/.config/chbox: also where the secrets are.
+    pub home: PathBuf,
     pub global: BTreeMap<String, String>,
     /// The directory's own settings: what the menu edits and saves.
     pub dircfg: BTreeMap<String, String>,
@@ -447,6 +580,7 @@ impl Config {
             global_path,
             dir_path,
             state_path: dir_state_path(home, dir),
+            home: home.to_path_buf(),
             global: global.values,
             dircfg: own.values,
             extra: own.extra,
@@ -556,6 +690,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("dirs")).unwrap();
         dir
+    }
+
+    #[test]
+    fn secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tmp_home("secrets");
+        assert!(!OPENAI_KEY.is_set(&home));
+        OPENAI_KEY.save(&home, " sk-abc\n").unwrap();
+        assert!(OPENAI_KEY.is_set(&home));
+        let path = OPENAI_KEY.path(&home);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sk-abc\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        OPENAI_KEY.remove(&home).unwrap();
+        assert!(!OPENAI_KEY.is_set(&home));
+        // Every agent setting is in a submenu that exists.
+        for s in SETTINGS {
+            if let Some(agent) = s.agent {
+                assert!(AGENT_MENUS.iter().any(|m| m.agent == agent), "{}", s.key);
+            }
+        }
     }
 
     #[test]

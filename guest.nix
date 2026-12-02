@@ -45,6 +45,26 @@ let
     - Don't collect garbage (`nix-collect-garbage`, `nix store gc`, `nix-store
       --delete`): it would delete unused paths from the host's store.
   '';
+
+  # The agents, with the keys from the menu (in /run/chbox) in their own
+  # environment only. Claude prefers the subscription token to an API key.
+  claude = pkgs.writeShellScriptBin "claude" ''
+    if [ -s /run/chbox/claude-token ]; then
+      export CLAUDE_CODE_OAUTH_TOKEN=$(< /run/chbox/claude-token)
+    elif [ -s /run/chbox/anthropic-api-key ]; then
+      export ANTHROPIC_API_KEY=$(< /run/chbox/anthropic-api-key)
+    fi
+    exec ${lib.getExe pkgs.claude-code} "$@"
+  '';
+  opencode = pkgs.writeShellScriptBin "opencode" ''
+    if [ -s /run/chbox/anthropic-api-key ]; then
+      export ANTHROPIC_API_KEY=$(< /run/chbox/anthropic-api-key)
+    fi
+    if [ -s /run/chbox/openai-api-key ]; then
+      export OPENAI_API_KEY=$(< /run/chbox/openai-api-key)
+    fi
+    exec ${lib.getExe pkgs.opencode} "$@"
+  '';
 in
 {
   imports = [ (modulesPath + "/profiles/minimal.nix") ];
@@ -119,7 +139,7 @@ in
     CODEX_HOME = "/var/lib/chbox/codex";
   };
 
-  # Per-launch data from run.sh: agent, claude-token, git-name, git-email,
+  # Per-launch data from run.sh: settings, the keys, git-name, git-email,
   # repo-path and the port forwards.
   fileSystems."/run/chbox" = {
     device = "chbox";
@@ -198,9 +218,9 @@ in
   nixpkgs.config.allowUnfreePredicate = pkg: lib.getName pkg == "claude-code";
   environment.systemPackages = [
     pkgs.git
-    pkgs.claude-code
+    claude
     pkgs.codex
-    pkgs.opencode
+    opencode
     # Only exists in the VM: typed into the wrong terminal, it powers off nothing.
     (pkgs.writeShellScriptBin "vm-poweroff" "exec sudo poweroff")
   ];
@@ -215,14 +235,13 @@ in
   };
   # On the console login: pick up the per-launch data, skip the agents'
   # first-run prompts, and start tmux with the chosen agent in the first pane
-  # (a shell once it exits, or right away with none). It runs without
-  # permission prompts: the VM is the sandbox. Leaving tmux ends the login;
-  # getty logs in again. `vm-poweroff` exits the VM.
+  # (a shell once it exits, or right away with none). By default it runs
+  # without permission prompts: the VM is the sandbox. Leaving tmux ends the
+  # login; getty logs in again. `vm-poweroff` exits the VM.
   programs.bash.loginShellInit = ''
     if [ -z "''${TMUX-}" ] && [ "$(tty)" = /dev/hvc0 ]; then
-      if [ -s /run/chbox/claude-token ]; then
-        export CLAUDE_CODE_OAUTH_TOKEN=$(< /run/chbox/claude-token)
-      fi
+      # The settings, as resolved on the host.
+      setting() { sed -n "s/^$1=//p" /run/chbox/settings; }
       if [ -s /run/chbox/git-name ]; then
         export GIT_AUTHOR_NAME=$(< /run/chbox/git-name) GIT_COMMITTER_NAME=$(< /run/chbox/git-name)
       fi
@@ -238,22 +257,44 @@ in
         (umask 077; ${lib.getExe pkgs.jq} -s "$@" ".[0] * .[1] | $filter" "$file" "$base" > "$file.chbox")
         mv "$file.chbox" "$file"
       }
+      # An API key (Claude's last 20 characters of it) counts as approved.
       merge "$CLAUDE_CONFIG_DIR/.claude.json" ${claudeJson} \
-        '.projects[$repo].hasTrustDialogAccepted = true' --arg repo "$repo"
+        '.projects[$repo].hasTrustDialogAccepted = true
+         | if $key == "" then . else
+             .customApiKeyResponses.approved |= ((. // []) + [$key | .[-20:]] | unique)
+           end' \
+        --arg repo "$repo" --arg key "$(cat /run/chbox/anthropic-api-key 2>/dev/null)"
       merge "$CLAUDE_CONFIG_DIR/settings.json" ${claudeSettings} .
-      install -m 600 ${sandboxNote} "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-      install -m 600 ${sandboxNote} "$CODEX_HOME/AGENTS.md"
       mkdir -p ~/.config ~/.local/share ~/.local/state
       ln -sfn /var/lib/chbox/opencode/config ~/.config/opencode
       ln -sfn /var/lib/chbox/opencode/share ~/.local/share/opencode
       ln -sfn /var/lib/chbox/opencode/state ~/.local/state/opencode
-      install -m 600 ${sandboxNote} ~/.config/opencode/AGENTS.md
-      case $(< /run/chbox/agent) in
-        codex) agent="codex --dangerously-bypass-approvals-and-sandbox" ;;
-        opencode) agent="opencode --auto" ;;
-        none) exec tmux new-session -A -s main -c "$repo" ;;
-        *) agent="claude --dangerously-skip-permissions" ;;
-      esac
+      note() { # SETTING FILE
+        if [ "$(setting "$1")" = on ]; then
+          install -m 600 ${sandboxNote} "$2"
+        else
+          rm -f "$2"
+        fi
+      }
+      note CLAUDE_NOTE "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+      note CODEX_NOTE "$CODEX_HOME/AGENTS.md"
+      note OPENCODE_NOTE ~/.config/opencode/AGENTS.md
+      # Codex only takes a key as its login. It replaces another login (e.g.
+      # with ChatGPT) in this directory's state.
+      if [ -s /run/chbox/openai-api-key ]; then
+        codex login --with-api-key < /run/chbox/openai-api-key > /dev/null
+      fi
+      agent=$(setting AGENT)
+      if [ "$agent" = none ]; then
+        exec tmux new-session -A -s main -c "$repo"
+      fi
+      if [ "$(setting "''${agent^^}_PROMPTS")" = skip ]; then
+        case $agent in
+          claude) agent+=" --dangerously-skip-permissions" ;;
+          codex) agent+=" --dangerously-bypass-approvals-and-sandbox" ;;
+          opencode) agent+=" --auto" ;;
+        esac
+      fi
       exec tmux new-session -A -s main -c "$repo" "$agent; exec bash"
     fi
   '';
