@@ -45,6 +45,12 @@
           nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.clippy ];
           postCheck = "cargo clippy --offline --all-targets -- -D warnings";
         });
+        # Boots chbox in a VM: needs KVM with nested virtualization.
+        integration = import ./test.nix {
+          inherit pkgs;
+          chbox = self.packages.${system}.default;
+          guestPkgs = guest.pkgs;
+        };
       };
 
       packages.${system} = {
