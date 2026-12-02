@@ -37,7 +37,13 @@ struct App {
 pub fn run(cfg: Config) -> Result<Outcome, String> {
     let mut app = App::new(cfg);
     let mut terminal = ratatui::try_init().map_err(|e| format!("terminal: {e}"))?;
-    let result = app.event_loop(&mut terminal);
+    // ratatui only draws cells that differ from its last frame, which it
+    // assumes blank: whatever is on the screen must really be gone, even if
+    // the alternate screen arrives with leftovers (e.g. after nix build output).
+    let result = terminal
+        .clear()
+        .map_err(|e| format!("terminal: {e}"))
+        .and_then(|()| app.event_loop(&mut terminal));
     ratatui::restore();
     result
 }
