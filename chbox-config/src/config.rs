@@ -181,16 +181,6 @@ pub const AGENTS: &[&str] = &["claude", "codex", "opencode", "none"];
 
 pub const SETTINGS: &[Setting] = &[
     Setting {
-        key: "AGENT",
-        label: "Agent",
-        help: "the coding agent that starts in the VM: claude (Claude Code), codex, \
-               opencode, or none for just a shell. All are installed, to start by hand",
-        default: "claude",
-        kind: Kind::Choice(AGENTS),
-        sudo: false,
-        menu: None,
-    },
-    Setting {
         key: "CPUS",
         label: "vCPUs",
         help: "number of vCPUs",
@@ -247,6 +237,16 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Devices,
         sudo: true,
+        menu: None,
+    },
+    Setting {
+        key: "AGENT",
+        label: "Agent",
+        help: "the coding agent that starts in the VM: claude (Claude Code), codex, \
+               opencode, or none for just a shell. All are installed, to start by hand",
+        default: "claude",
+        kind: Kind::Choice(AGENTS),
+        sudo: false,
         menu: None,
     },
     note("CLAUDE_NOTE", "claude"),
