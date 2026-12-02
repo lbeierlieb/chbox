@@ -159,7 +159,8 @@ pub struct Names {
     subclasses: HashMap<(u8, u8), String>,
 }
 
-/// Where the build put pci.ids (see flake.nix), and where distributions do.
+/// Where the build put pci.ids and usb.ids (see flake.nix), and where
+/// distributions do.
 const PCI_IDS: &[&str] = &[
     match option_env!("CHBOX_PCI_IDS") {
         Some(p) => p,
@@ -167,13 +168,30 @@ const PCI_IDS: &[&str] = &[
     },
     "/usr/share/misc/pci.ids",
 ];
+const USB_IDS: &[&str] = &[
+    match option_env!("CHBOX_USB_IDS") {
+        Some(p) => p,
+        None => "/usr/share/hwdata/usb.ids",
+    },
+    "/usr/share/misc/usb.ids",
+];
 
 impl Names {
-    pub fn load() -> Self {
-        PCI_IDS
+    fn load(paths: &[&str]) -> Self {
+        paths
             .iter()
             .find_map(|p| fs::read_to_string(p).ok())
             .map_or_else(Names::default, |text| Names::parse(&text))
+    }
+
+    pub fn pci() -> Self {
+        Names::load(PCI_IDS)
+    }
+
+    /// usb.ids has the same layout for vendors and devices; its other
+    /// sections are skipped.
+    pub fn usb() -> Self {
+        Names::load(USB_IDS)
     }
 
     /// Vendors and their devices come first, each `XXXX  name`, devices
@@ -237,15 +255,110 @@ impl Names {
     /// Like "Intel Corporation I211 Gigabit Network Connection", or the IDs.
     pub fn name(&self, dev: &Device) -> String {
         let ids = format!("{:04x}:{:04x}", dev.vendor, dev.device);
-        match (
-            self.vendors.get(&dev.vendor),
-            self.devices.get(&(dev.vendor, dev.device)),
-        ) {
+        match self.lookup(dev.vendor, dev.device) {
             (Some(v), Some(d)) => format!("{v} {d}"),
             (Some(v), None) => format!("{v} device {ids}"),
             _ => format!("device {ids}"),
         }
     }
+
+    fn lookup(&self, vendor: u16, device: u16) -> (Option<&String>, Option<&String>) {
+        (
+            self.vendors.get(&vendor),
+            self.devices.get(&(vendor, device)),
+        )
+    }
+
+    /// Like lsusb: "Bus 001 Device 003: ID 046d:c52b Logitech, Inc. Unifying
+    /// Receiver". What usb.ids doesn't know, the device's own strings tell.
+    pub fn usb_line(&self, u: &UsbDevice) -> String {
+        let name = match self.lookup(u.vendor, u.product) {
+            (Some(v), Some(d)) => format!("{v} {d}"),
+            (v, None) => {
+                let strings: Vec<&str> = [
+                    u.manufacturer.as_deref().or(v.map(String::as_str)),
+                    u.product_name.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                strings.join(" ")
+            }
+            (None, Some(d)) => d.clone(),
+        };
+        format!(
+            "Bus {:03} Device {:03}: ID {:04x}:{:04x} {name}",
+            u.bus, u.dev, u.vendor, u.product
+        )
+    }
+}
+
+/// A USB device on a host controller, from sysfs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbDevice {
+    pub bus: u32,
+    pub dev: u32,
+    pub vendor: u16,
+    pub product: u16,
+    /// The device's own description of itself, if it has one.
+    pub manufacturer: Option<String>,
+    pub product_name: Option<String>,
+}
+
+/// The USB devices connected to a PCI device (if it's a USB controller), hubs
+/// too, sorted like lsusb. Below the controller are its root hubs (`usb1`),
+/// below those the devices (`1-2`), and below hubs their devices (`1-2.3`);
+/// interfaces (`1-2:1.0`) and everything else are skipped.
+pub fn usb_devices(sys: &Path, addr: &str) -> Vec<UsbDevice> {
+    fn walk(dir: &Path, list: &mut Vec<UsbDevice>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let root_hub = name
+                .strip_prefix("usb")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let device = name.split_once('-').is_some_and(|(bus, port)| {
+                !bus.is_empty()
+                    && bus.bytes().all(|b| b.is_ascii_digit())
+                    && !port.is_empty()
+                    && port.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            });
+            if !root_hub && !device {
+                continue;
+            }
+            let p = e.path();
+            let dec = |f: &str| fs::read_to_string(p.join(f)).ok()?.trim().parse().ok();
+            let text = |f: &str| {
+                let s = fs::read_to_string(p.join(f)).ok()?.trim().to_string();
+                (!s.is_empty()).then_some(s)
+            };
+            if device
+                && let (Some(bus), Some(dev), Some(vendor), Some(product)) = (
+                    dec("busnum"),
+                    dec("devnum"),
+                    read_hex(&p.join("idVendor")),
+                    read_hex(&p.join("idProduct")),
+                )
+            {
+                list.push(UsbDevice {
+                    bus,
+                    dev,
+                    vendor: vendor as u16,
+                    product: product as u16,
+                    manufacturer: text("manufacturer"),
+                    product_name: text("product"),
+                });
+            }
+            walk(&p, list);
+        }
+    }
+    let mut list = Vec::new();
+    walk(&sys.join("bus/pci/devices").join(addr), &mut list);
+    list.sort_by_key(|u| (u.bus, u.dev));
+    list
 }
 
 #[cfg(test)]
@@ -386,6 +499,50 @@ mod tests {
             check(&["0000:09:00.0"]).unwrap_err(),
             "PCI device 09:00.0 is not on this host"
         );
+
+        // A USB controller with a root hub per bus, a receiver and a hub
+        // with a device behind it; interfaces in between.
+        fake_device(&sys, "0000:03:00.0", "0x0c0330", 16, Some("xhci_hcd"));
+        let ctl = sys.join("devices/pci0000:00/0000:03:00.0");
+        let usb = |path: &str, files: &[(&str, &str)]| {
+            let d = ctl.join(path);
+            fs::create_dir_all(&d).unwrap();
+            for (f, v) in files {
+                fs::write(d.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        let ids = |bus, dev, vendor, product| {
+            [
+                ("busnum", bus),
+                ("devnum", dev),
+                ("idVendor", vendor),
+                ("idProduct", product),
+            ]
+        };
+        usb("usb1", &ids("1", "1", "1d6b", "0002"));
+        usb("usb1/1-0:1.0", &[]);
+        usb("usb1/1-2", &ids("1", "3", "046d", "c52b"));
+        usb("usb1/1-2/1-2:1.0", &[]);
+        usb("usb1/1-4", &ids("1", "2", "05e3", "0610"));
+        let mut gadget = ids("1", "5", "1234", "5678").to_vec();
+        gadget.extend([("manufacturer", "Acme"), ("product", "Gadget")]);
+        usb("usb1/1-4/1-4.1", &gadget);
+        usb("usb2", &ids("2", "1", "1d6b", "0003"));
+        let found = usb_devices(&sys, "0000:03:00.0");
+        let names = Names::parse(
+            "046d  Logitech, Inc.\n\tc52b  Unifying Receiver\n05e3  Genesys Logic, Inc.\n\
+             AT 0100  USB\n\t01  whatever\n",
+        );
+        let lines: Vec<String> = found.iter().map(|u| names.usb_line(u)).collect();
+        assert_eq!(
+            lines,
+            [
+                "Bus 001 Device 002: ID 05e3:0610 Genesys Logic, Inc.",
+                "Bus 001 Device 003: ID 046d:c52b Logitech, Inc. Unifying Receiver",
+                "Bus 001 Device 005: ID 1234:5678 Acme Gadget",
+            ]
+        );
+        assert!(usb_devices(&sys, "0000:01:00.0").is_empty());
         fs::remove_dir_all(PathBuf::from(&sys)).unwrap();
     }
 }
