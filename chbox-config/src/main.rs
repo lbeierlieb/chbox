@@ -49,7 +49,11 @@ fn run() -> Result<ExitCode, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let home = config::config_home()?;
     let dir = std::env::current_dir().map_err(|e| format!("current directory: {e}"))?;
-    let load = || Config::load(&dir, &home, |k| std::env::var(k).ok());
+    let load = || {
+        let mut c = Config::load(&dir, &home, |k| std::env::var(k).ok())?;
+        c.read_git();
+        Ok::<_, String>(c)
+    };
 
     match args.as_slice() {
         ["help"] => print!("{}", usage(&home)),
