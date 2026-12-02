@@ -6,12 +6,13 @@
   ...
 }:
 let
-  # Home is a tmpfs, so these are copied fresh on every boot.
+  # Home is a tmpfs, so these are copied fresh on every boot. The login adds
+  # the boxed directory, whose path is only known then, as a trusted project.
   claudeJson = pkgs.writeText "claude.json" (
     builtins.toJSON {
       hasCompletedOnboarding = true;
       bypassPermissionsModeAccepted = true;
-      projects."/repo".hasTrustDialogAccepted = true;
+      projects = { };
     }
   );
   claudeSettings = pkgs.writeText "claude-settings.json" (
@@ -69,11 +70,28 @@ in
     };
     neededForBoot = true;
   };
-  fileSystems."/repo" = {
-    device = "repo";
-    fsType = "virtiofs";
+  # The boxed directory, at the same path as on the host (run.sh passes it in
+  # /run/chbox/repo-path), so paths match on both sides. Mounted before the
+  # console login, which starts in it.
+  systemd.services.chbox-mount-repo = {
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "getty-pre.target" ];
+    before = [ "getty-pre.target" ];
+    requires = [ "run-chbox.mount" ];
+    after = [ "run-chbox.mount" ];
+    path = [ pkgs.util-linux ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      repo=$(< /run/chbox/repo-path)
+      mkdir -p "$repo"
+      mount -t virtiofs repo "$repo"
+    '';
   };
-  # Per-launch data from run.sh: claude-token, git-name, git-email.
+  # Per-launch data from run.sh: claude-token, git-name, git-email,
+  # repo-path and the port forwards.
   fileSystems."/run/chbox" = {
     device = "chbox";
     fsType = "virtiofs";
@@ -176,10 +194,14 @@ in
       if [ -s /run/chbox/git-email ]; then
         export GIT_AUTHOR_EMAIL=$(< /run/chbox/git-email) GIT_COMMITTER_EMAIL=$(< /run/chbox/git-email)
       fi
-      [ -e ~/.claude.json ] || install -m 600 ${claudeJson} ~/.claude.json
+      repo=$(< /run/chbox/repo-path)
+      if [ ! -e ~/.claude.json ]; then
+        (umask 077; ${lib.getExe pkgs.jq} --arg repo "$repo" \
+          '.projects[$repo].hasTrustDialogAccepted = true' ${claudeJson} > ~/.claude.json)
+      fi
       mkdir -p ~/.claude
       [ -e ~/.claude/settings.json ] || install -m 600 ${claudeSettings} ~/.claude/settings.json
-      exec tmux new-session -A -s main -c /repo \
+      exec tmux new-session -A -s main -c "$repo" \
         "claude --dangerously-skip-permissions; exec bash"
     fi
   '';

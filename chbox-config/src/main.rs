@@ -14,8 +14,8 @@ const EXIT_QUIT: u8 = 3;
 fn usage(home: &std::path::Path) -> String {
     let mut s = format!(
         "usage: chbox [option]
-Boots a sandbox VM with the current directory at /repo. The first time in a
-directory, it opens the settings menu.
+Boots a sandbox VM with the current directory shared into it, at the same path.
+The first time in a directory, it opens the settings menu.
 
   -m, --menu      open the settings menu for this directory before booting
   --show-config   print the settings for this directory and where each comes from
