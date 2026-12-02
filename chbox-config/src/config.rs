@@ -178,14 +178,6 @@ pub const SETTINGS: &[Setting] = &[
         sudo: false,
     },
     Setting {
-        key: "DISK_SIZE",
-        label: "Store disk size",
-        help: "size of the throwaway /nix/store write layer, e.g. 20G",
-        default: "20G",
-        kind: Kind::Size,
-        sudo: false,
-    },
-    Setting {
         key: "FORWARD_TO_VM",
         label: "Ports host → VM",
         help: "host ports forwarded to ports in the VM, e.g. 8080, 8080:3000 \
@@ -560,7 +552,11 @@ mod tests {
     fn layering_and_save() {
         let home = tmp_home("layers");
         let dir = Path::new("/some/project");
-        fs::write(home.join("defaults.conf"), "MEMORY=16G\nDISK_SIZE=40G\n").unwrap();
+        fs::write(
+            home.join("defaults.conf"),
+            "MEMORY=16G\nFORWARD_TO_VM=8080\n",
+        )
+        .unwrap();
         fs::write(dir_config_path(&home, dir), "CPUS=2\nMEMORY=4G\nNEW=x\n").unwrap();
         let env = |k: &str| (k == "CHBOX_CPUS").then(|| "6".to_string());
         let mut c = Config::load(dir, &home, env).unwrap();
@@ -569,7 +565,10 @@ mod tests {
             ("6".into(), Source::Env("CHBOX_CPUS".into()))
         );
         assert_eq!(c.effective("MEMORY"), ("4G".into(), Source::Dir));
-        assert_eq!(c.effective("DISK_SIZE"), ("40G".into(), Source::Global));
+        assert_eq!(
+            c.effective("FORWARD_TO_VM"),
+            ("8080".into(), Source::Global)
+        );
         assert_eq!(c.inherited("CPUS"), ("4".into(), Source::Default));
 
         c.dircfg.remove("MEMORY");

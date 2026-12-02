@@ -1,5 +1,4 @@
 {
-  config,
   lib,
   pkgs,
   modulesPath,
@@ -20,6 +19,31 @@ let
       skipDangerousModePermissionPrompt = true;
     }
   );
+  # What Claude should know about this VM, as its user-level instructions.
+  claudeMd = pkgs.writeText "CLAUDE.md" ''
+    # Running in chbox
+
+    You run in a chbox VM, sandboxed from the host.
+
+    ## Nix
+    - This VM has no Nix store of its own: /nix/store is the host's (read-only) and
+      every Nix command uses the host's daemon, as an untrusted user. Builds run on
+      the host and their results appear here right away. NixOS integration tests run
+      on the host's KVM.
+    - Build logs: `nix build -L` while building, `nix log <drv>` afterwards.
+    - A failing NixOS test keeps nothing. To get its log, screenshots and files the
+      test script copied out, build a variant that always succeeds:
+      ```nix
+      pkgs.runCommand "''${test.name}-debug" { requiredSystemFeatures = [ "kvm" "nixos-test" ]; } '''
+        mkdir -p $out
+        ''${test.driver}/bin/nixos-test-driver -o $out > $out/log 2>&1 || echo $? > $out/failed
+      '''
+      ```
+    - `driverInteractive` runs the test VMs inside this VM: fine for simple tests,
+      impractical for tests that use virtualisation themselves.
+    - Don't collect garbage (`nix-collect-garbage`, `nix store gc`, `nix-store
+      --delete`): it would delete unused paths from the host's store.
+  '';
 in
 {
   imports = [ (modulesPath + "/profiles/minimal.nix") ];
@@ -32,9 +56,6 @@ in
   boot.initrd.availableKernelModules = [
     "virtio_pci"
     "virtiofs"
-    "virtio_blk"
-    "ext4"
-    "overlay"
   ];
   boot.initrd.kernelModules = [ "virtio_console" ];
   boot.kernelParams = [
@@ -50,25 +71,20 @@ in
     fsType = "tmpfs";
     options = [ "mode=755" ];
   };
-  # /nix/store = host store (read-only, virtiofs) + throwaway disk (writes).
-  fileSystems."/nix/.ro-store" = {
+  # The host's Nix store, read-only. The VM builds nothing itself: its Nix
+  # works on the host's store through the host's daemon (see below), and what
+  # that adds appears here right away.
+  fileSystems."/nix/store" = {
     device = "nixstore";
     fsType = "virtiofs";
     options = [ "ro" ];
     neededForBoot = true;
   };
-  fileSystems."/nix/.rw-store" = {
-    device = "/dev/disk/by-label/chbox-store";
-    fsType = "ext4";
-    neededForBoot = true;
-  };
-  fileSystems."/nix/store" = {
-    overlay = {
-      lowerdir = [ "/nix/.ro-store" ];
-      upperdir = "/nix/.rw-store/store";
-      workdir = "/nix/.rw-store/work";
-    };
-    neededForBoot = true;
+  # The host's build logs, where `nix log` looks for them.
+  fileSystems."/nix/var/log/nix" = {
+    device = "nixlog";
+    fsType = "virtiofs";
+    options = [ "ro" ];
   };
   # The boxed directory, at the same path as on the host (run.sh passes it in
   # /run/chbox/repo-path), so paths match on both sides. Mounted before the
@@ -201,6 +217,7 @@ in
       fi
       mkdir -p ~/.claude
       [ -e ~/.claude/settings.json ] || install -m 600 ${claudeSettings} ~/.claude/settings.json
+      [ -e ~/.claude/CLAUDE.md ] || install -m 600 ${claudeMd} ~/.claude/CLAUDE.md
       exec tmux new-session -A -s main -c "$repo" \
         "claude --dangerously-skip-permissions; exec bash"
     fi
@@ -211,35 +228,26 @@ in
       "nix-command"
       "flakes"
     ];
-    trusted-users = [ "dev" ];
     # nixosSystem pins nixpkgs in /etc/nix/registry.json; skip the global download.
     flake-registry = "";
   };
   nix.channel.enable = false;
 
-  # The Nix database starts empty each boot: register the guest's own closure
-  # (passed by the runner as chbox.registration=...) before nix-daemon starts.
-  systemd.services.chbox-register-store = {
-    # Same ordering as nixpkgs' register-nix-paths (qemu-vm.nix): early in
-    # boot, before anything (including nix-daemon) can use the store.
-    unitConfig.DefaultDependencies = false;
-    wantedBy = [ "sysinit.target" ];
-    before = [
-      "sysinit.target"
-      "shutdown.target"
-      "nix-daemon.socket"
-      "nix-daemon.service"
-    ];
-    after = [ "local-fs.target" ];
-    conflicts = [ "shutdown.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      RemainAfterExit = true;
-    };
+  # Every Nix command in the VM, whoever runs it, uses the daemon socket at its
+  # standard place. It leads over vsock to chbox-relay on the host, which
+  # starts an untrusted client of the host's daemon for each connection. The
+  # VM's own daemon has nothing to do: the store is read-only here.
+  systemd.services.nix-daemon.enable = false;
+  systemd.sockets.nix-daemon.enable = false;
+  systemd.services.chbox-nix-daemon = {
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "getty-pre.target" ];
+    before = [ "getty-pre.target" ];
+    path = [ pkgs.socat ];
     script = ''
-      if [[ "$(< /proc/cmdline)" =~ chbox.registration=([^ ]*) ]]; then
-        ${config.nix.package}/bin/nix-store --load-db < "''${BASH_REMATCH[1]}"
-      fi
+      mkdir -p /nix/var/nix/daemon-socket
+      exec socat UNIX-LISTEN:/nix/var/nix/daemon-socket/socket,fork,mode=666,unlink-early \
+        VSOCK-CONNECT:2:50000 # chbox-relay's NIX_DAEMON_PORT
     '';
   };
 
