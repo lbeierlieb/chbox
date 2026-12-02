@@ -122,6 +122,34 @@ pub fn group_of<'a>(dev: &Device, all: &'a [Device]) -> Vec<&'a Device> {
         .collect()
 }
 
+/// Whether the devices (full addresses) can go to the VM: they exist, aren't
+/// bridges, and include their whole IOMMU groups.
+pub fn check_passthrough(addrs: &[String], all: &[Device]) -> Result<(), String> {
+    for addr in addrs {
+        let short = short_addr(addr);
+        let dev = all
+            .iter()
+            .find(|d| &d.addr == addr)
+            .ok_or_else(|| format!("PCI device {short} is not on this host"))?;
+        if dev.is_bridge() {
+            return Err(format!(
+                "PCI device {short} is a bridge, it stays with the host"
+            ));
+        }
+        if dev.group.is_none() {
+            return Err(format!("PCI device {short} is in no IOMMU group"));
+        }
+        if let Some(other) = group_of(dev, all).iter().find(|d| !addrs.contains(&d.addr)) {
+            return Err(format!(
+                "PCI device {short} shares its IOMMU group with {}, which must go to \
+                 the VM too ('chbox -m' selects whole groups)",
+                short_addr(&other.addr)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Names from the pci.ids database, as lspci shows them.
 #[derive(Default)]
 pub struct Names {
@@ -339,6 +367,25 @@ mod tests {
             .collect();
         assert_eq!(group, ["0000:01:00.0", "0000:01:00.1"]);
         assert_eq!(group_of(&all[3], &all).len(), 1);
+
+        let check = |addrs: &[&str]| {
+            let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+            check_passthrough(&addrs, &all)
+        };
+        assert!(check(&["0000:01:00.0", "0000:01:00.1", "0000:02:00.0"]).is_ok());
+        assert!(
+            check(&["0000:01:00.0"])
+                .unwrap_err()
+                .starts_with("PCI device 01:00.0 shares its IOMMU group with 01:00.1,")
+        );
+        assert_eq!(
+            check(&["0000:00:01.0"]).unwrap_err(),
+            "PCI device 00:01.0 is a bridge, it stays with the host"
+        );
+        assert_eq!(
+            check(&["0000:09:00.0"]).unwrap_err(),
+            "PCI device 09:00.0 is not on this host"
+        );
         fs::remove_dir_all(PathBuf::from(&sys)).unwrap();
     }
 }
