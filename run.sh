@@ -52,7 +52,7 @@ NFT
     --memory size="$CHBOX_MEMORY",shared=on \
     --fs tag=nixstore,socket="$CHBOX_RUNDIR/sock/store.sock" tag=repo,socket="$CHBOX_RUNDIR/sock/repo.sock" \
       tag=chbox,socket="$CHBOX_RUNDIR/sock/guest.sock" \
-    --disk path="$CHBOX_DISK",image_type=raw \
+      tag=nixlog,socket="$CHBOX_RUNDIR/sock/log.sock" \
     --net tap=tap0 \
     --vsock cid=3,socket="$CHBOX_RUNDIR/sock/vsock.sock" \
     --console tty \
@@ -103,29 +103,39 @@ settings=$(chbox-config resolve)
 while IFS='=' read -r key value; do
   cfg[$key]=$value
 done <<< "$settings"
-CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]} DISK_SIZE=${cfg[DISK_SIZE]}
+CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]}
 # Each is ADDR/HOSTPORT:VMPORT.
 read -ra forward_to_vm <<< "${cfg[FORWARD_TO_VM]}"
 read -ra forward_to_host <<< "${cfg[FORWARD_TO_HOST]}"
 
+# The VM has no Nix store of its own: it works on the host's, through the
+# host's daemon (an untrusted client of it, see chbox-relay).
+if ! command -v nix > /dev/null || [ ! -S /nix/var/nix/daemon-socket/socket ]; then
+  echo "chbox: error: chbox needs a multi-user Nix (with nix-daemon) on the host" >&2
+  exit 1
+fi
+if ! nix --extra-experimental-features nix-command daemon --help 2>&1 | grep -q -- --process-ops; then
+  echo "chbox: error: the host's Nix is too old: chbox needs 'nix daemon --process-ops'" >&2
+  exit 1
+fi
+
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
-disk=
 cleanup() {
   # shellcheck disable=SC2046
   kill $(jobs -p) 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$rundir"
-  [ -z "$disk" ] || rm -f "$disk"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# Throwaway, sparse write layer for /nix/store. Not in $XDG_RUNTIME_DIR: that's RAM.
-cachedir=${XDG_CACHE_HOME:-$HOME/.cache}/chbox
-mkdir -p "$cachedir"
-disk=$(mktemp "$cachedir/store.XXXXXX.img")
-truncate -s "$DISK_SIZE" "$disk"
-mkfs.ext4 -q -m 0 -L chbox-store -E lazy_itable_init=1,lazy_journal_init=1 "$disk"
+# The VM runs from the host's store: keep chbox's closure (with the guest
+# system) from the host's garbage collection while it runs. The root is in
+# $rundir and goes away with it.
+if ! nix-store --add-root "$rundir/gcroot" --indirect --realise \
+  "$(dirname "$(dirname "$(realpath "$0")")")" > /dev/null; then
+  echo "chbox: warning: could not protect the VM's files from garbage collection" >&2
+fi
 
 # virtiofsd stays outside pasta's namespace: as namespace root it would try to
 # switch credentials. Its sockets are plain files, reachable from inside.
@@ -146,6 +156,18 @@ jail -- virtiofsd \
   --shared-dir=/nix/store \
   --readonly \
   --cache=always \
+  --translate-uid=map:0:65534:1 \
+  --translate-gid=map:0:65534:1 \
+  --sandbox=none \
+  --log-level=error &
+
+# The host's build logs, for `nix log` in the VM. There may be none yet.
+logdir=/nix/var/log/nix
+[ -d "$logdir" ] || logdir=$(mkdir "$rundir/no-logs" && echo "$rundir/no-logs")
+jail --ro-bind "$logdir" "$logdir" -- virtiofsd \
+  --socket-path="$rundir/sock/log.sock" \
+  --shared-dir="$logdir" \
+  --readonly \
   --translate-uid=map:0:65534:1 \
   --translate-gid=map:0:65534:1 \
   --sandbox=none \
@@ -259,7 +281,7 @@ jail --ro-bind "$rundir/guest" "$rundir/guest" -- virtiofsd \
   --sandbox=none \
   --log-level=error &
 
-for sock in store repo guest; do
+for sock in store log repo guest; do
   for _ in $(seq 100); do
     [ -S "$rundir/sock/$sock.sock" ] && break
     sleep 0.05
@@ -270,25 +292,22 @@ done
 # (Size and resizes reach the guest through the virtio console itself.)
 cmdline="init=$TOPLEVEL/init $(cat "$TOPLEVEL/kernel-params")"
 cmdline+=" systemd.tty.term.hvc0=${TERM:-xterm-256color}"
-cmdline+=" chbox.registration=$REGISTRATION"
 
 host_addrs=$(ip -4 -o addr show | awk '{ sub("/.*", "", $4); print $4 }' | paste -sd,)
-
-# Port forwards don't touch the network: they go over vsock, through
-# cloud-hypervisor's socket on the host and relays to 127.0.0.1 on either side.
-# chbox-relay says "ready" once it listens everywhere, or exits with the reason.
-relay_args=()
+# The guest's Nix daemon socket and the port forwards don't touch the network:
+# they go over vsock, through cloud-hypervisor's socket on the host to
+# chbox-relay. It says "ready" once it listens everywhere, or exits with the
+# reason.
+relay_args=(nix-daemon)
 for f in "${forward_to_vm[@]}"; do relay_args+=(to-vm "$f"); done
 for f in "${forward_to_host[@]}"; do relay_args+=(to-host "$f"); done
-if [ ${#relay_args[@]} -gt 0 ]; then
-  setpriv --pdeathsig KILL chbox-relay "$rundir/sock/vsock.sock" "${relay_args[@]}" \
-    > "$rundir/relay-ready" &
-  relay=$!
-  until [ -s "$rundir/relay-ready" ]; do
-    kill -0 "$relay" 2>/dev/null || exit 1
-    sleep 0.02
-  done
-fi
+setpriv --pdeathsig KILL chbox-relay "$rundir/sock/vsock.sock" "${relay_args[@]}" \
+  > "$rundir/relay-ready" &
+relay=$!
+until [ -s "$rundir/relay-ready" ]; do
+  kill -0 "$relay" 2>/dev/null || exit 1
+  sleep 0.02
+done
 
 echo "chbox: booting VM ($CPUS CPUs, $MEMORY), shut down with: sudo poweroff"
 for f in "${forward_to_vm[@]}"; do
@@ -306,7 +325,7 @@ done
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.
 CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY \
-CHBOX_RUNDIR=$rundir CHBOX_DISK=$disk CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
+CHBOX_RUNDIR=$rundir CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
   setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4 \
     --map-host-loopback none --dns-forward "$DNS_FWD" \
     -t none -u none -T none -U none \

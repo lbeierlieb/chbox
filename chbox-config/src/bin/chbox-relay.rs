@@ -1,6 +1,6 @@
-//! Host side of chbox's port forwards over vsock.
+//! Host side of chbox's vsock connections: port forwards and the Nix daemon.
 //!
-//! `chbox-relay VSOCK_SOCKET (to-vm FORWARD | to-host FORWARD)...`
+//! `chbox-relay VSOCK_SOCKET [to-vm FORWARD | to-host FORWARD | nix-daemon]...`
 //!
 //! to-vm: listens on the forward's host address and port. For every connection
 //! it opens a vsock connection to the VM through cloud-hypervisor's socket (its
@@ -12,6 +12,11 @@
 //! a connection to VSOCK_SOCKET_<port>. The relay listens there and connects to
 //! the host's 127.0.0.1 and port, nothing else.
 //!
+//! nix-daemon: the guest's Nix daemon socket leads to port NIX_DAEMON_PORT. For
+//! every connection the relay starts the host's `nix daemon --stdio`, as an
+//! untrusted client of the host's store: it processes each request itself and
+//! passes it on to the real daemon only as far as an untrusted user may.
+//!
 //! Prints "ready" once everything listens, so run.sh can fail early; after
 //! that it's silent, since it shares the terminal with the VM.
 
@@ -19,7 +24,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
 use chbox_config::config::{Dir, Forward};
@@ -28,6 +33,9 @@ use chbox_config::config::{Dir, Forward};
 /// 1023, so the guest side needs no privileges, and clear of anything else
 /// using vsock.
 const VSOCK_BASE: u32 = 1 << 16;
+
+/// The guest's Nix daemon socket connects here (guest.nix has the same number).
+const NIX_DAEMON_PORT: u32 = 50000;
 
 trait Stream: Read + Write + Send + Sized + 'static {
     fn try_clone(&self) -> io::Result<Self>;
@@ -106,40 +114,105 @@ fn serve_to_host(listener: UnixListener, port: u16) {
     }
 }
 
-const USAGE: &str = "usage: chbox-relay VSOCK_SOCKET (to-vm FORWARD | to-host FORWARD)...";
+/// Like io::copy, without its splice() shortcut for pipes: from a pipe into a
+/// socket, splice() waits for as much data as it asked for, so a short message
+/// (like the daemon's handshake) would never arrive.
+fn pump(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&buf[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn serve_nix_daemon(listener: UnixListener) {
+    for conn in listener.incoming() {
+        let Ok(vsock) = conn else { continue };
+        thread::spawn(move || {
+            // The host's own nix, matching its daemon. Its stderr would end up
+            // on the VM's console, so it goes nowhere; the client in the VM
+            // gets errors through the protocol.
+            let child = Command::new("nix")
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command daemon-trust-override mounted-ssh-store",
+                    "daemon",
+                    "--stdio",
+                    "--process-ops",
+                    "--force-untrusted",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+            let Ok(mut child) = child else { return };
+            let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take())
+            else {
+                return;
+            };
+            let Ok(mut from_vm) = vsock.try_clone() else {
+                return;
+            };
+            let to_daemon = thread::spawn(move || {
+                let _ = pump(&mut from_vm, &mut stdin);
+                // Dropping stdin: the daemon sees the client is gone.
+            });
+            let mut to_vm = vsock;
+            let _ = pump(&mut stdout, &mut to_vm);
+            let _ = to_vm.shutdown(Shutdown::Write);
+            let _ = to_daemon.join();
+            let _ = child.wait();
+        });
+    }
+}
+
+const USAGE: &str =
+    "usage: chbox-relay VSOCK_SOCKET [to-vm FORWARD | to-host FORWARD | nix-daemon]...";
+
+/// A listener on cloud-hypervisor's socket for the guest's connections to `port`.
+fn listen_for_guest(socket: &Path, port: u32) -> Result<UnixListener, String> {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(format!("_{port}"));
+    UnixListener::bind(&path)
+        .map_err(|e| format!("cannot listen on {}: {e}", Path::new(&path).display()))
+}
 
 fn run(args: &[String]) -> Result<(), String> {
     let [socket, rest @ ..] = args else {
         return Err(USAGE.into());
     };
-    if rest.len() % 2 != 0 {
-        return Err(USAGE.into());
-    }
     let socket = PathBuf::from(socket);
-    let mut workers = Vec::new();
-    for pair in rest.chunks(2) {
-        let dir = match pair[0].as_str() {
-            "to-vm" => Dir::ToVm,
-            "to-host" => Dir::ToHost,
-            other => return Err(format!("unknown direction {other}")),
+    let mut workers: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+    let mut args = rest.iter();
+    // Bind everything first: then the threads only serve.
+    while let Some(arg) = args.next() {
+        let mut forward = |dir| match args.next() {
+            Some(f) => Forward::parse(f, dir),
+            None => Err(USAGE.to_string()),
         };
-        let f = Forward::parse(&pair[1], dir)?;
-        // Bind everything first: then the threads only serve.
-        workers.push(match dir {
-            Dir::ToVm => {
+        match arg.as_str() {
+            "to-vm" => {
+                let f = forward(Dir::ToVm)?;
                 let listener = TcpListener::bind((f.addr, f.host))
                     .map_err(|e| format!("cannot listen on {}:{}: {e}", f.addr, f.host))?;
                 let (socket, port) = (socket.clone(), VSOCK_BASE + u32::from(f.guest));
-                Box::new(move || serve_to_vm(listener, socket, port)) as Box<dyn FnOnce() + Send>
+                workers.push(Box::new(move || serve_to_vm(listener, socket, port)));
             }
-            Dir::ToHost => {
-                let mut path = socket.clone().into_os_string();
-                path.push(format!("_{}", VSOCK_BASE + u32::from(f.host)));
-                let listener = UnixListener::bind(&path)
-                    .map_err(|e| format!("cannot listen on {}: {e}", Path::new(&path).display()))?;
-                Box::new(move || serve_to_host(listener, f.host))
+            "to-host" => {
+                let f = forward(Dir::ToHost)?;
+                let listener = listen_for_guest(&socket, VSOCK_BASE + u32::from(f.host))?;
+                workers.push(Box::new(move || serve_to_host(listener, f.host)));
             }
-        });
+            "nix-daemon" => {
+                let listener = listen_for_guest(&socket, NIX_DAEMON_PORT)?;
+                workers.push(Box::new(move || serve_nix_daemon(listener)));
+            }
+            other => return Err(format!("unknown argument {other}\n{USAGE}")),
+        }
     }
     println!("ready");
     let threads: Vec<_> = workers.into_iter().map(thread::spawn).collect();
