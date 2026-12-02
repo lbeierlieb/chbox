@@ -27,6 +27,8 @@ The first time in a directory, it opens the settings menu.
 Settings come from (later wins): built-in defaults,
 {0}/defaults.conf, the directory's file under
 {0}/dirs/, and CHBOX_<KEY> environment variables.
+The agents' logins, sessions and settings persist per directory, under
+{0}/state/.
 ",
         home.display()
     );
@@ -52,6 +54,7 @@ fn run() -> Result<ExitCode, String> {
     match args.as_slice() {
         ["help"] => print!("{}", usage(&home)),
         ["path"] => println!("{}", config::dir_config_path(&home, &dir).display()),
+        ["state-path"] => println!("{}", config::dir_state_path(&home, &dir).display()),
         ["show"] => {
             let c = load()?;
             print_warnings(&c);
@@ -100,7 +103,7 @@ fn run() -> Result<ExitCode, String> {
             });
         }
         _ => {
-            eprintln!("usage: chbox-config help|path|show|resolve|menu [--first-run]");
+            eprintln!("usage: chbox-config help|path|state-path|show|resolve|menu [--first-run]");
             return Ok(ExitCode::from(2));
         }
     }
