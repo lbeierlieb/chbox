@@ -1,0 +1,9 @@
+[package]
+name = "chbox-config"
+version = "0.1.0"
+edition = "2024"
+description = "Per-directory settings and settings menu for chbox"
+license = "MIT"
+
+[dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

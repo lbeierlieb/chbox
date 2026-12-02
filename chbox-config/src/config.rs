@@ -1,0 +1,405 @@
+//! Settings, lowest to highest precedence: built-in defaults, defaults.conf,
+//! the directory's own file under dirs/, CHBOX_<KEY> environment variables.
+//! Files hold KEY=value lines and '#' comments.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    /// A positive integer.
+    Count,
+    /// A positive integer with a K, M or G suffix.
+    Size,
+}
+
+impl Kind {
+    pub fn valid(self, v: &str) -> bool {
+        let count =
+            |s: &str| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit());
+        match self {
+            Kind::Count => count(v),
+            Kind::Size => {
+                matches!(v.as_bytes().last(), Some(b'K' | b'M' | b'G')) && count(&v[..v.len() - 1])
+            }
+        }
+    }
+}
+
+pub struct Setting {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub default: &'static str,
+    pub kind: Kind,
+    /// Enabling it makes chbox use sudo; the menu marks it.
+    pub sudo: bool,
+}
+
+pub const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "CPUS",
+        label: "vCPUs",
+        help: "number of vCPUs",
+        default: "4",
+        kind: Kind::Count,
+        sudo: false,
+    },
+    Setting {
+        key: "MEMORY",
+        label: "Memory",
+        help: "guest RAM, e.g. 8G or 512M",
+        default: "8G",
+        kind: Kind::Size,
+        sudo: false,
+    },
+    Setting {
+        key: "DISK_SIZE",
+        label: "Store disk size",
+        help: "size of the throwaway /nix/store write layer, e.g. 20G",
+        default: "20G",
+        kind: Kind::Size,
+        sudo: false,
+    },
+];
+
+pub fn setting(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+fn env_var(key: &str) -> String {
+    format!("CHBOX_{key}")
+}
+
+/// `$XDG_CONFIG_HOME/chbox`, or `~/.config/chbox`.
+pub fn config_home() -> Result<PathBuf, String> {
+    let nonempty = |var| std::env::var_os(var).filter(|v| !v.is_empty());
+    let base = match nonempty("XDG_CONFIG_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(nonempty("HOME").ok_or("HOME is not set")?).join(".config"),
+    };
+    Ok(base.join("chbox"))
+}
+
+/// The file for a directory is named after its path: '/' becomes '-', bytes
+/// outside a safe set become %XX (so the mapping is unambiguous), e.g.
+/// /home/me/src/my-app -> home-me-src-my%2Dapp.conf.
+pub fn dir_config_path(home: &Path, dir: &Path) -> PathBuf {
+    let bytes = dir.as_os_str().as_bytes();
+    let mut name = String::new();
+    for &b in bytes.strip_prefix(b"/").unwrap_or(bytes) {
+        match b {
+            b'/' => name.push('-'),
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'.'
+            | b'_'
+            | b'+'
+            | b','
+            | b'@'
+            | b'='
+            | b'~' => name.push(b as char),
+            _ => write!(name, "%{b:02X}").unwrap(),
+        }
+    }
+    if name.is_empty() {
+        name.push('-');
+    }
+    // Stay below the usual 255-byte file name limit.
+    if name.len() > 200 {
+        name.truncate(150);
+        write!(name, "~{:016x}", fnv1a(bytes)).unwrap();
+    }
+    home.join("dirs").join(format!("{name}.conf"))
+}
+
+/// A stable hash (unlike std's), so long names map to the same file over time.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+#[derive(Default, Debug)]
+pub struct Parsed {
+    pub values: BTreeMap<String, String>,
+    /// Lines with settings this version doesn't know, kept when saving.
+    pub extra: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn is_key(k: &str) -> bool {
+    let mut bytes = k.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// `name` is used in messages.
+pub fn parse(text: &str, name: &str) -> Result<Parsed, String> {
+    let mut p = Parsed::default();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .filter(|(k, _)| is_key(k))
+            .ok_or_else(|| format!("{name}:{n}: expected KEY=value"))?;
+        let value = value.trim_end();
+        match setting(key) {
+            None => {
+                p.warnings
+                    .push(format!("{name}:{n}: unknown setting {key}, ignored"));
+                p.extra.push(line.to_string());
+            }
+            Some(s) if s.kind.valid(value) => {
+                p.values.insert(key.to_string(), value.to_string());
+            }
+            Some(s) => return Err(format!("{name}:{n}: invalid {key}={value} ({})", s.help)),
+        }
+    }
+    Ok(p)
+}
+
+fn read(path: &Path) -> Result<Parsed, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(&text, &path.display().to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Parsed::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Default,
+    Global,
+    Dir,
+    /// The environment variable's name.
+    Env(String),
+}
+
+pub struct Config {
+    pub dir: PathBuf,
+    pub global_path: PathBuf,
+    pub dir_path: PathBuf,
+    pub global: BTreeMap<String, String>,
+    /// The directory's own settings: what the menu edits and saves.
+    pub dircfg: BTreeMap<String, String>,
+    pub extra: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    pub fn load(
+        dir: &Path,
+        home: &Path,
+        getenv: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let global_path = home.join("defaults.conf");
+        let dir_path = dir_config_path(home, dir);
+        let global = read(&global_path)?;
+        let own = read(&dir_path)?;
+        let mut env = BTreeMap::new();
+        for s in SETTINGS {
+            let var = env_var(s.key);
+            if let Some(v) = getenv(&var).filter(|v| !v.is_empty()) {
+                if !s.kind.valid(&v) {
+                    return Err(format!("invalid {var}={v} ({})", s.help));
+                }
+                env.insert(s.key.to_string(), v);
+            }
+        }
+        let mut warnings = global.warnings;
+        warnings.extend(own.warnings);
+        Ok(Config {
+            dir: dir.to_path_buf(),
+            global_path,
+            dir_path,
+            global: global.values,
+            dircfg: own.values,
+            extra: own.extra,
+            env,
+            warnings,
+        })
+    }
+
+    /// What the directory inherits: from defaults.conf or built in.
+    pub fn inherited(&self, key: &str) -> (String, Source) {
+        match self.global.get(key) {
+            Some(v) => (v.clone(), Source::Global),
+            None => (
+                setting(key).map_or("", |s| s.default).to_string(),
+                Source::Default,
+            ),
+        }
+    }
+
+    pub fn effective(&self, key: &str) -> (String, Source) {
+        if let Some(v) = self.env.get(key) {
+            (v.clone(), Source::Env(env_var(key)))
+        } else if let Some(v) = self.dircfg.get(key) {
+            (v.clone(), Source::Dir)
+        } else {
+            self.inherited(key)
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "# chbox settings for {}\n# Written by 'chbox --menu', which does not keep comments.\n",
+            self.dir.display()
+        );
+        for s in SETTINGS {
+            if let Some(v) = self.dircfg.get(s.key) {
+                writeln!(out, "{}={v}", s.key).unwrap();
+            }
+        }
+        for line in &self.extra {
+            writeln!(out, "{line}").unwrap();
+        }
+        out
+    }
+
+    /// Writes the directory's file atomically.
+    pub fn save(&self) -> io::Result<()> {
+        if let Some(parent) = self.dir_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self
+            .dir_path
+            .with_extension(format!("conf.{}.tmp", std::process::id()));
+        fs::write(&tmp, self.render())
+            .and_then(|()| fs::rename(&tmp, &self.dir_path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+    }
+
+    /// For `chbox --show-config`.
+    pub fn show(&self) -> String {
+        let mut out = format!("directory: {}\n", self.dir.display());
+        let missing = if self.dir_path.exists() {
+            ""
+        } else {
+            " (not created yet)"
+        };
+        writeln!(out, "config:    {}{missing}\n", self.dir_path.display()).unwrap();
+        for s in SETTINGS {
+            let (value, source) = self.effective(s.key);
+            let source = match source {
+                Source::Default => "default".to_string(),
+                Source::Global => self.global_path.display().to_string(),
+                Source::Dir => self.dir_path.display().to_string(),
+                Source::Env(var) => format!("${var}"),
+            };
+            writeln!(out, "{:<10} {value:<8} {source}", s.key).unwrap();
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chbox-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dirs")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validation() {
+        assert!(Kind::Count.valid("4"));
+        assert!(Kind::Count.valid("12"));
+        for bad in ["", "0", "04", "-1", "4 ", "x"] {
+            assert!(!Kind::Count.valid(bad), "{bad:?}");
+        }
+        assert!(Kind::Size.valid("8G"));
+        assert!(Kind::Size.valid("512M"));
+        for bad in ["", "G", "8", "0G", "8T", "8g", "8GB", "ä"] {
+            assert!(!Kind::Size.valid(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn escaping() {
+        let home = Path::new("/h");
+        let name = |dir: &str| {
+            let p = dir_config_path(home, Path::new(dir));
+            p.file_name().unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(name("/home/me/src/my-app"), "home-me-src-my%2Dapp.conf");
+        assert_eq!(name("/tmp/my-dir ä"), "tmp-my%2Ddir%20%C3%A4.conf");
+        assert_eq!(name("/"), "-.conf");
+        assert_ne!(name("/a-b"), name("/a/b"));
+        let long = format!("/{}", "x".repeat(300));
+        let n = name(&long);
+        assert!(n.len() < 255);
+        assert_ne!(n, name(&format!("{long}y")));
+    }
+
+    #[test]
+    fn parsing() {
+        let p = parse("# c\n\n  # indented\nCPUS=2  \nFOO=1\n", "f").unwrap();
+        assert_eq!(p.values["CPUS"], "2");
+        assert_eq!(p.extra, ["FOO=1"]);
+        assert_eq!(p.warnings, ["f:5: unknown setting FOO, ignored"]);
+        assert_eq!(
+            parse("garbage", "f").unwrap_err(),
+            "f:1: expected KEY=value"
+        );
+        assert_eq!(
+            parse(" CPUS=2", "f").unwrap_err(),
+            "f:1: expected KEY=value"
+        );
+        assert!(
+            parse("MEMORY=lots", "f")
+                .unwrap_err()
+                .starts_with("f:1: invalid MEMORY=lots")
+        );
+    }
+
+    #[test]
+    fn layering_and_save() {
+        let home = tmp_home("layers");
+        let dir = Path::new("/some/project");
+        fs::write(home.join("defaults.conf"), "MEMORY=16G\nDISK_SIZE=40G\n").unwrap();
+        fs::write(dir_config_path(&home, dir), "CPUS=2\nMEMORY=4G\nNEW=x\n").unwrap();
+        let env = |k: &str| (k == "CHBOX_CPUS").then(|| "6".to_string());
+        let mut c = Config::load(dir, &home, env).unwrap();
+        assert_eq!(
+            c.effective("CPUS"),
+            ("6".into(), Source::Env("CHBOX_CPUS".into()))
+        );
+        assert_eq!(c.effective("MEMORY"), ("4G".into(), Source::Dir));
+        assert_eq!(c.effective("DISK_SIZE"), ("40G".into(), Source::Global));
+        assert_eq!(c.inherited("CPUS"), ("4".into(), Source::Default));
+
+        c.dircfg.remove("MEMORY");
+        c.save().unwrap();
+        let c = Config::load(dir, &home, |_| None).unwrap();
+        assert_eq!(c.effective("CPUS"), ("2".into(), Source::Dir));
+        assert_eq!(c.effective("MEMORY"), ("16G".into(), Source::Global));
+        assert_eq!(c.extra, ["NEW=x"]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn bad_env() {
+        let home = tmp_home("env");
+        let env = |k: &str| (k == "CHBOX_CPUS").then(|| "0".to_string());
+        let err = Config::load(Path::new("/p"), &home, env).err().unwrap();
+        assert_eq!(err, "invalid CHBOX_CPUS=0 (number of vCPUs)");
+        fs::remove_dir_all(home).unwrap();
+    }
+}
