@@ -2,8 +2,9 @@
 # cloud-hypervisor on nested KVM. One test, two boots of the same directory:
 #
 #  1. AGENT=none: the shares, settings, keys, notes, git identity, Nix, port
-#     forwards and the firewall, as seen from inside; the file ownership,
-#     the forward to the VM and the lock, from outside; vm-poweroff.
+#     forwards, the firewall and PCI passthrough (of a NIC QEMU emulates), as
+#     seen from inside; the file ownership, the forward to the VM, the lock and
+#     the device's driver, from outside; vm-poweroff.
 #  2. AGENT=claude, with other settings: the state from boot 1 is still
 #     there, and Claude started as configured.
 #
@@ -44,6 +45,7 @@ let
     check "CPUS" test "$(nproc)" = 2
     check "MEMORY" awk '/MemTotal/ { exit !($2 > 1.5e6 && $2 <= 2097152) }' /proc/meminfo
     check "NESTED" test -c /dev/kvm
+    check "PCI_DEVICES" grep -qx 0x10d3 /sys/bus/pci/devices/*/device
     check "the settings" grep -qx AGENT=none /run/chbox/settings
     check "the git name, from the repo's config" test "$GIT_AUTHOR_NAME" = "Test User"
     check "the git email, from the global config" test "$GIT_COMMITTER_EMAIL" = test@example.com
@@ -93,15 +95,29 @@ pkgs.testers.runNixOSTest {
     virtualisation = {
       memorySize = 6144;
       cores = 4;
+      # PCI passthrough: an IOMMU, and a device of its own (an Intel NIC)
+      # behind a root port, so it's alone in its IOMMU group.
+      qemu.options = [
+        "-machine q35,kernel-irqchip=split"
+        "-device intel-iommu,intremap=on"
+        "-device pcie-root-port,id=passthrough,chassis=1"
+        "-device e1000e,bus=passthrough"
+      ];
     };
+    boot.kernelParams = [ "intel_iommu=on" ];
     # pasta needs a default route to take its addresses from.
     networking.defaultGateway = {
       address = "192.168.1.254";
       interface = "eth1";
     };
+    security.sudo.wheelNeedsPassword = false;
     users.users.alice = {
       isNormalUser = true;
-      extraGroups = [ "kvm" ];
+      # chbox runs chbox-vfio with sudo, for PCI passthrough.
+      extraGroups = [
+        "kvm"
+        "wheel"
+      ];
     };
     environment.systemPackages = [
       chbox
@@ -155,6 +171,12 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.succeed("test -c /dev/kvm")
 
+    # The device for PCI passthrough, and the driver it has.
+    nic = machine.succeed("grep -l 0x10d3 /sys/bus/pci/devices/*/device").split("/")[-2]
+    def nic_driver():
+        return machine.succeed(f"basename $(readlink /sys/bus/pci/devices/{nic}/driver)").strip()
+    assert nic_driver() == "e1000e", nic_driver()
+
     with subtest("setup"):
         alice("""
           git config --global user.email test@example.com
@@ -173,6 +195,7 @@ pkgs.testers.runNixOSTest {
             "AGENT=none",
             "FORWARD_TO_VM=8003:7003",
             "FORWARD_TO_HOST=7001",
+            f"PCI_DEVICES={nic}",
         ]
         alice(f"mkdir -p $(dirname {conf}) && printf '%s\\n' {' '.join(settings)} > {conf}")
         # On the host: one port the VM may reach (forwarded), one it may not.
@@ -195,10 +218,12 @@ pkgs.testers.runNixOSTest {
         )
         out = machine.fail("su - alice -c 'cd ${proj} && chbox' 2>&1")
         assert "already running in this directory" in out, out
+        assert nic_driver() == "vfio-pci", nic_driver()
 
     with subtest("vm-poweroff"):
         poweroff()
         alice("flock -n ~/.config/chbox/state/*.lock true")
+        assert nic_driver() == "e1000e", "the PCI device was not given back"
 
     with subtest("second boot"):
         boot("CHBOX_AGENT=claude CHBOX_CLAUDE_PROMPTS=ask CHBOX_CLAUDE_NOTE=off")
