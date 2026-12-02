@@ -1,7 +1,3 @@
-CPUS=${CHBOX_CPUS:-4}
-MEMORY=${CHBOX_MEMORY:-8G}
-DISK_SIZE=${CHBOX_DISK_SIZE:-20G}
-
 # Guest network (guest.nix has the matching static config), on a tap device
 # inside pasta's namespace. DNS_FWD is a made-up address that pasta forwards
 # to the host's resolver.
@@ -52,8 +48,8 @@ NFT
     --kernel "$KERNEL" \
     --initramfs "$INITRD" \
     --cmdline "$CHBOX_CMDLINE" \
-    --cpus boot="$CPUS",nested=on \
-    --memory size="$MEMORY",shared=on \
+    --cpus boot="$CHBOX_CPUS",nested=on \
+    --memory size="$CHBOX_MEMORY",shared=on \
     --fs tag=nixstore,socket="$CHBOX_RUNDIR/sock/store.sock" tag=repo,socket="$CHBOX_RUNDIR/sock/repo.sock" \
       tag=chbox,socket="$CHBOX_RUNDIR/sock/guest.sock" \
     --disk path="$CHBOX_DISK",image_type=raw \
@@ -62,9 +58,33 @@ NFT
     --serial off
 fi
 
-# Canonical path: protect() compares realpath output against it, and a
-# symlinked $PWD would match nothing.
+# Canonical path: names the config file. protect() compares realpath output
+# against it, and a symlinked $PWD would match nothing.
 cd -P .
+
+# Settings live in chbox-config: per-directory files, the menu, validation.
+menu_args=(--first-run) # the menu only the first time in a directory
+case ${1-} in
+  "") ;;
+  -m | --menu) menu_args=() ;;
+  -h | --help) exec chbox-config help ;;
+  --config-path) exec chbox-config path ;;
+  --show-config) exec chbox-config show ;;
+  *) echo "chbox: unknown option: $1" >&2; chbox-config help >&2; exit 2 ;;
+esac
+menu_rc=0
+chbox-config menu "${menu_args[@]}" || menu_rc=$?
+case $menu_rc in
+  0) ;;
+  3) exit 0 ;; # quit instead of booting
+  *) exit "$menu_rc" ;;
+esac
+declare -A cfg
+settings=$(chbox-config resolve)
+while IFS='=' read -r key value; do
+  cfg[$key]=$value
+done <<< "$settings"
+CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]} DISK_SIZE=${cfg[DISK_SIZE]}
 
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 disk=
@@ -227,6 +247,7 @@ echo "chbox: booting VM ($CPUS CPUs, $MEMORY), shut down with: sudo poweroff"
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.
+CHBOX_CPUS=$CPUS CHBOX_MEMORY=$MEMORY \
 CHBOX_RUNDIR=$rundir CHBOX_DISK=$disk CHBOX_CMDLINE=$cmdline CHBOX_HOST_ADDRS=$host_addrs \
   setpriv --pdeathsig KILL pasta --quiet --foreground --config-net -4 \
     --map-host-loopback none --dns-forward "$DNS_FWD" \
