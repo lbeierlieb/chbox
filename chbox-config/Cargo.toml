@@ -2,7 +2,7 @@
 name = "chbox-config"
 version = "0.1.0"
 edition = "2024"
-description = "Per-directory settings and settings menu for chbox"
+description = "Host-side tools for chbox: settings, settings menu, port relays"
 license = "MIT"
 
 [dependencies]

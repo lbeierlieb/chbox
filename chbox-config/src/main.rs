@@ -1,13 +1,12 @@
 //! Settings for chbox: run.sh calls this from the directory being boxed
 //! (canonical path), and reads the values from `resolve`.
 
-mod config;
 mod menu;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use config::{Config, SETTINGS};
+use chbox_config::config::{self, Config, SETTINGS};
 
 /// `menu`: the user chose to quit instead of booting.
 const EXIT_QUIT: u8 = 3;
@@ -56,12 +55,13 @@ fn run() -> Result<ExitCode, String> {
             print_warnings(&c);
             print!("{}", c.show());
         }
-        // KEY=value lines; the values are validated, so they are plain words.
+        // KEY=value lines. Values are validated and normalized: plain words, or
+        // for lists, space-separated words.
         ["resolve"] => {
             let c = load()?;
             print_warnings(&c);
             for s in SETTINGS {
-                println!("{}={}", s.key, c.effective(s.key).0);
+                println!("{}={}", s.key, s.resolved(&c.effective(s.key).0));
             }
         }
         // Exits 0 to boot, EXIT_QUIT to quit. With --first-run, only shows
