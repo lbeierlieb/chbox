@@ -22,8 +22,8 @@ pub enum Kind {
     Forwards(Dir),
     /// A comma-separated list of host PCI addresses, see `pci`.
     Devices,
-    /// "on" or "off".
-    Switch,
+    /// One of a few words, which the menu cycles through.
+    Choice(&'static [&'static str]),
 }
 
 /// Which way port forwards go.
@@ -49,7 +49,7 @@ impl Kind {
             }
             Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
             Kind::Devices => pci::parse_addrs(v).is_ok(),
-            Kind::Switch => matches!(v, "on" | "off"),
+            Kind::Choice(values) => values.contains(&v),
         }
     }
 }
@@ -168,6 +168,8 @@ pub struct Setting {
     pub sudo: bool,
 }
 
+pub const ON_OFF: &[&str] = &["on", "off"];
+
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "CPUS",
@@ -191,7 +193,7 @@ pub const SETTINGS: &[Setting] = &[
         help: "on or off: whether the VM can run VMs itself with KVM, e.g. a NixOS \
                test's driverInteractive (builds run on the host and don't need it)",
         default: "on",
-        kind: Kind::Switch,
+        kind: Kind::Choice(ON_OFF),
         sudo: false,
     },
     Setting {
@@ -555,9 +557,10 @@ mod tests {
         for bad in ["", "G", "8", "0G", "8T", "8g", "8GB", "ä"] {
             assert!(!Kind::Size.valid(bad), "{bad:?}");
         }
-        assert!(Kind::Switch.valid("on") && Kind::Switch.valid("off"));
+        const ON: Kind = Kind::Choice(ON_OFF);
+        assert!(ON.valid("on") && ON.valid("off"));
         for bad in ["", "On", "yes", "1"] {
-            assert!(!Kind::Switch.valid(bad), "{bad:?}");
+            assert!(!ON.valid(bad), "{bad:?}");
         }
     }
 
