@@ -457,7 +457,7 @@ done
 nested=
 [ "$NESTED" = on ] || nested=", no nested VMs"
 if [ -z "$dry" ]; then
-  echo "chbox: booting VM ($CPUS CPUs, $MEMORY$nested), shut down with: sudo poweroff"
+  echo "chbox: booting VM ($CPUS CPUs, $MEMORY$nested), shut down with: vm-poweroff"
 fi
 for f in "${forward_to_vm[@]}"; do
   addr=${f%%/*} ports=${f#*/}

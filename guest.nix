@@ -201,6 +201,8 @@ in
     pkgs.claude-code
     pkgs.codex
     pkgs.opencode
+    # Only exists in the VM: typed into the wrong terminal, it powers off nothing.
+    (pkgs.writeShellScriptBin "vm-poweroff" "exec sudo poweroff")
   ];
   # The store is read-only: updating in place can't work.
   environment.variables.DISABLE_AUTOUPDATER = "1";
@@ -214,7 +216,7 @@ in
   # On the console login: pick up the per-launch data, skip the agents'
   # first-run prompts, and start tmux with the chosen agent in the first pane
   # (a shell once it exits). It runs without permission prompts: the VM is the
-  # sandbox. Leaving tmux ends the login; getty logs in again. `sudo poweroff`
+  # sandbox. Leaving tmux ends the login; getty logs in again. `vm-poweroff`
   # exits the VM.
   programs.bash.loginShellInit = ''
     if [ -z "''${TMUX-}" ] && [ "$(tty)" = /dev/hvc0 ]; then
