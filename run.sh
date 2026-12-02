@@ -188,6 +188,22 @@ if ! nix --extra-experimental-features nix-command daemon --help 2>&1 | grep -q 
   exit 1
 fi
 
+# One VM per directory: two would share the agents' state, and the agents'
+# databases can't take writes from two VMs (locks don't reach across them).
+# The lock is next to the state, out of the VM's reach, and held by chbox
+# and everything it starts until the VM is gone. A dry run only checks it.
+statedir=$(chbox-config state-path)
+lockfile=$statedir.lock
+if [ -z "$dry" ] || [ -e "$lockfile" ]; then
+  mkdir -p "$(dirname "$lockfile")"
+  exec {lock}<> "$lockfile"
+  if ! flock -n "$lock"; then
+    echo "chbox: error: chbox is already running in this directory (PID $(< "$lockfile"))" >&2
+    exit 1
+  fi
+  [ -n "$dry" ] || printf '%s\n' "$$" > "$lockfile"
+fi
+
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 cleanup() {
   # chbox-vfio gives the PCI devices back once nothing has its stdin open.
@@ -357,7 +373,6 @@ jail --bind "$PWD" "$PWD" "${bwrap_args[@]}" -- virtiofsd \
 # The agents' state for this directory (logins, sessions, their settings),
 # read-write at /var/lib/chbox, kept across boots. Only this directory's: a
 # VM can't touch another project's.
-statedir=$(chbox-config state-path)
 run mkdir -p -m 700 "$statedir"
 run mkdir -p "$statedir"/{claude,codex,opencode/{config,share,state}}
 jail --bind "$statedir" "$statedir" -- virtiofsd \
