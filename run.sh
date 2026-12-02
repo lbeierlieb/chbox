@@ -88,6 +88,7 @@ done <<< "$settings"
 CPUS=${cfg[CPUS]} MEMORY=${cfg[MEMORY]} DISK_SIZE=${cfg[DISK_SIZE]}
 # Each is ADDR/HOSTPORT:VMPORT.
 read -ra forward_to_vm <<< "${cfg[FORWARD_TO_VM]}"
+read -ra forward_to_host <<< "${cfg[FORWARD_TO_HOST]}"
 
 rundir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/chbox.XXXXXX")
 disk=
@@ -220,10 +221,15 @@ else
 fi
 git config --get user.name > "$rundir/guest/git-name" || true
 git config --get user.email > "$rundir/guest/git-email" || true
-# The VM ports the guest relays vsock connections to.
+# For the guest's relays: the VM ports vsock connections go to, and per
+# forward to the host, the VM port to listen on and the host port.
 for f in "${forward_to_vm[@]}"; do
   echo "${f##*:}"
 done > "$rundir/guest/forward-to-vm"
+for f in "${forward_to_host[@]}"; do
+  ports=${f#*/}
+  echo "${ports##*:} ${ports%%:*}"
+done > "$rundir/guest/forward-to-host"
 
 jail --ro-bind "$rundir/guest" "$rundir/guest" -- virtiofsd \
   --socket-path="$rundir/sock/guest.sock" \
@@ -249,12 +255,14 @@ cmdline+=" chbox.registration=$REGISTRATION"
 
 host_addrs=$(ip -4 -o addr show | awk '{ sub("/.*", "", $4); print $4 }' | paste -sd,)
 
-# Port forwards into the VM don't touch the network: chbox-relay listens on the
-# host and connects through cloud-hypervisor's vsock socket, the guest hands
-# that on to 127.0.0.1. The relay says "ready" once it listens on every port,
-# or exits with the reason.
-if [ ${#forward_to_vm[@]} -gt 0 ]; then
-  setpriv --pdeathsig KILL chbox-relay to-vm "$rundir/sock/vsock.sock" "${forward_to_vm[@]}" \
+# Port forwards don't touch the network: they go over vsock, through
+# cloud-hypervisor's socket on the host and relays to 127.0.0.1 on either side.
+# chbox-relay says "ready" once it listens everywhere, or exits with the reason.
+relay_args=()
+for f in "${forward_to_vm[@]}"; do relay_args+=(to-vm "$f"); done
+for f in "${forward_to_host[@]}"; do relay_args+=(to-host "$f"); done
+if [ ${#relay_args[@]} -gt 0 ]; then
+  setpriv --pdeathsig KILL chbox-relay "$rundir/sock/vsock.sock" "${relay_args[@]}" \
     > "$rundir/relay-ready" &
   relay=$!
   until [ -s "$rundir/relay-ready" ]; do
@@ -269,8 +277,12 @@ for f in "${forward_to_vm[@]}"; do
   [ "$addr" != 127.0.0.1 ] || addr=localhost
   echo "chbox: forwarding $addr:${ports%%:*} to port ${ports##*:} in the VM"
 done
-# IPv4 only; pasta forwards no ports and nothing maps to the host. Forwards
-# to the VM go over vsock (above).
+for f in "${forward_to_host[@]}"; do
+  ports=${f#*/}
+  echo "chbox: forwarding port ${ports##*:} in the VM to localhost:${ports%%:*}"
+done
+# IPv4 only; pasta forwards no ports and nothing maps to the host. Port
+# forwards go over vsock (above).
 # Run as a job and wait: bash only handles signals (and so cleans up) between
 # commands, and a foreground child would block that. Without job control a
 # job's stdin would be /dev/null, so hand it the terminal explicitly.

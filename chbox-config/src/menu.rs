@@ -15,7 +15,8 @@ use ratatui::widgets::{
 use ratatui::{DefaultTerminal, Frame};
 
 use chbox_config::config::{
-    Config, Forward, Kind, SETTINGS, Setting, Source, check_forwards, join_forwards, parse_forwards,
+    Config, Dir, Forward, Kind, SETTINGS, Setting, Source, check_forwards, join_forwards,
+    parse_forwards,
 };
 
 pub enum Outcome {
@@ -34,6 +35,7 @@ enum Mode {
 
 struct Sub {
     setting: &'static Setting,
+    dir: Dir,
     entries: Vec<Forward>,
     table: TableState,
     /// Editing an entry (None: a new one), and the text typed so far.
@@ -167,12 +169,12 @@ impl Sub {
                 EditKey::Confirm => {
                     let index = *index;
                     let mut entries = self.entries.clone();
-                    let result = Forward::parse(buf).and_then(|f| {
+                    let result = Forward::parse(buf, self.dir).and_then(|f| {
                         match index {
                             Some(i) => entries[i] = f,
                             None => entries.push(f),
                         }
-                        check_forwards(&entries)
+                        check_forwards(&entries, self.dir)
                     });
                     match result {
                         Err(e) => *status = Some((e, Color::Red)),
@@ -230,18 +232,22 @@ impl Sub {
             .enumerate()
             .map(|(i, f)| {
                 editing(Some(i)).unwrap_or_else(|| {
-                    let listen = if f.addr == Ipv4Addr::LOCALHOST {
-                        "localhost".dim()
-                    } else if f.addr.is_unspecified() {
-                        "all interfaces".yellow()
-                    } else {
-                        f.addr.to_string().yellow()
+                    // The listening side first, then where it leads.
+                    let (listen, from, to) = match self.dir {
+                        Dir::ToHost => ("VM localhost".dim(), f.guest, f.host),
+                        Dir::ToVm if f.addr == Ipv4Addr::LOCALHOST => {
+                            ("localhost".dim(), f.host, f.guest)
+                        }
+                        Dir::ToVm if f.addr.is_unspecified() => {
+                            ("all interfaces".yellow(), f.host, f.guest)
+                        }
+                        Dir::ToVm => (f.addr.to_string().yellow(), f.host, f.guest),
                     };
                     Row::new(vec![
                         Line::from(listen),
-                        Line::from(f.host.to_string().bold()),
+                        Line::from(from.to_string().bold()),
                         Line::from("→".dim()),
-                        Line::from(f.guest.to_string().bold()),
+                        Line::from(to.to_string().bold()),
                     ])
                 })
             })
@@ -304,10 +310,13 @@ impl App {
         match self.cfg.save() {
             Ok(()) => {
                 self.dirty = false;
-                self.status = Some((
-                    format!("Saved to {}", tilde(&self.cfg.dir_path)),
-                    Color::Green,
-                ));
+                self.status = Some(match self.cfg.check_combination() {
+                    Ok(()) => (
+                        format!("Saved to {}", tilde(&self.cfg.dir_path)),
+                        Color::Green,
+                    ),
+                    Err(e) => (format!("Saved, but {e}"), Color::Yellow),
+                });
                 true
             }
             Err(e) => {
@@ -334,7 +343,7 @@ impl App {
         None
     }
 
-    fn open_sub(&mut self, setting: &'static Setting) {
+    fn open_sub(&mut self, setting: &'static Setting, dir: Dir) {
         // Starts from what the directory has now, set there or inherited.
         let value = match self.cfg.dircfg.get(setting.key) {
             Some(v) => v.clone(),
@@ -342,7 +351,8 @@ impl App {
         };
         self.mode = Mode::Sub(Sub {
             setting,
-            entries: parse_forwards(&value).unwrap_or_default(),
+            dir,
+            entries: parse_forwards(&value, dir).unwrap_or_default(),
             table: TableState::default().with_selected(0),
             edit: None,
             changed: false,
@@ -366,8 +376,8 @@ impl App {
         match code {
             code if navigate(&mut self.table, SETTINGS.len(), code) => {}
             KeyCode::Enter | KeyCode::Char('e') | KeyCode::Right | KeyCode::Char('l') => {
-                if s.kind == Kind::Forwards {
-                    self.open_sub(s);
+                if let Kind::Forwards(dir) = s.kind {
+                    self.open_sub(s, dir);
                 } else {
                     self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
                     self.status = None;
@@ -382,7 +392,14 @@ impl App {
             KeyCode::Char('s') => {
                 self.save();
             }
-            KeyCode::Char('b') if self.save() => return Some(Outcome::Boot),
+            KeyCode::Char('b') => {
+                // Booting would fail on it; saving is still fine.
+                if let Err(e) = self.cfg.check_combination() {
+                    self.status = Some((format!("Can't boot: {e}"), Color::Red));
+                } else if self.save() {
+                    return Some(Outcome::Boot);
+                }
+            }
             KeyCode::Char('q') | KeyCode::Esc => {
                 if !self.dirty {
                     return Some(Outcome::Quit);
@@ -447,7 +464,11 @@ impl App {
             ),
             _ => {
                 let mut shown = s.display(&value);
-                let more = if s.kind == Kind::Forwards { " ▸" } else { "" };
+                let more = if matches!(s.kind, Kind::Forwards(_)) {
+                    " ▸"
+                } else {
+                    ""
+                };
                 let room = max.saturating_sub(more.chars().count());
                 if shown.chars().count() > room {
                     shown = shown
@@ -492,13 +513,17 @@ impl App {
             "built in"
         };
         let mut lines = vec![Line::from(format!("{}.", capitalized(s.help)))];
-        if s.kind == Kind::Forwards {
-            lines.push(Line::from(
+        let note = match s.kind {
+            Kind::Forwards(Dir::ToVm) => Some(
                 "In the VM, connections arrive from 127.0.0.1, so servers listening on \
-                 localhost there are reachable."
-                    .dim(),
-            ));
-        }
+                 localhost there are reachable.",
+            ),
+            Kind::Forwards(Dir::ToHost) => {
+                Some("On the host, connections arrive from 127.0.0.1, as if made there.")
+            }
+            _ => None,
+        };
+        lines.extend(note.map(|n| Line::from(n.dim())));
         lines.push(Line::from(
             format!("Default: {} ({from}).", s.display(&default)).dim(),
         ));
@@ -564,7 +589,13 @@ impl App {
                     Constraint::Fill(1),
                 ],
             )
-            .header(Row::new(["Listen on", "Host port", "", "VM port"]).dim())
+            .header(
+                Row::new(match sub.dir {
+                    Dir::ToVm => ["Listen on", "Host port", "", "VM port"],
+                    Dir::ToHost => ["Listen on", "VM port", "", "Host port"],
+                })
+                .dim(),
+            )
             .block(block)
             .row_highlight_style(Style::new().bold())
             .highlight_symbol(" ▸ ");
@@ -578,8 +609,11 @@ impl App {
                 if let Some(y) = y {
                     let area =
                         Rect::new(table_area.x + 4, y, table_area.width.saturating_sub(5), 1);
-                    let placeholder = "e.g. 8080, 8080:3000 or 0.0.0.0/8080:3000".to_string();
-                    f.render_widget(editor(buf, placeholder), area);
+                    let placeholder = match sub.dir {
+                        Dir::ToVm => "e.g. 8080, 8080:3000 or 0.0.0.0/8080:3000 (host:VM)",
+                        Dir::ToHost => "e.g. 5432 or 5432:15432 (host:VM)",
+                    };
+                    f.render_widget(editor(buf, placeholder.to_string()), area);
                 }
             }
         } else {
