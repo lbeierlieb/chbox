@@ -18,7 +18,7 @@ use ratatui::widgets::{
 use ratatui::{DefaultTerminal, Frame};
 
 use chbox_config::config::{
-    AGENT_MENUS, AgentMenu, Config, Dir, Forward, Kind, SETTINGS, Secret, Setting, Source,
+    Config, Dir, Forward, Kind, SETTINGS, SUBMENUS, Secret, Setting, Source, Submenu,
     check_forwards, join_forwards, parse_forwards,
 };
 use chbox_config::pci::{self, Device, Names, UsbDevice};
@@ -350,20 +350,20 @@ impl PciSub {
     }
 }
 
-/// A row of the main list or of an agent's submenu.
+/// A row of the main list or of a submenu.
 #[derive(Clone, Copy)]
 enum Entry {
     Setting(&'static Setting),
-    /// Opens the agent's submenu.
-    Agent(&'static AgentMenu),
+    /// Opens a submenu.
+    Menu(&'static Submenu),
     Secret(&'static Secret),
 }
 
 struct App {
     iommu: bool,
     cfg: Config,
-    /// The agent submenu shown instead of the main list.
-    menu: Option<&'static AgentMenu>,
+    /// The submenu shown instead of the main list.
+    menu: Option<&'static Submenu>,
     /// The main list's selected row, while a submenu is open.
     main_row: usize,
     table: TableState,
@@ -617,16 +617,16 @@ impl App {
         }
     }
 
-    /// The rows shown: the main list (the agents' submenus after the agent
+    /// The rows shown: the main list (the submenus after the agent
     /// setting), or the open submenu's keys and settings.
     fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
         match self.menu {
             None => {
-                for s in SETTINGS.iter().filter(|s| s.agent.is_none()) {
+                for s in SETTINGS.iter().filter(|s| s.menu.is_none()) {
                     entries.push(Entry::Setting(s));
                     if s.key == "AGENT" {
-                        entries.extend(AGENT_MENUS.iter().map(Entry::Agent));
+                        entries.extend(SUBMENUS.iter().map(Entry::Menu));
                     }
                 }
             }
@@ -635,7 +635,7 @@ impl App {
                 entries.extend(
                     SETTINGS
                         .iter()
-                        .filter(|s| s.agent == Some(menu.agent))
+                        .filter(|s| s.menu == Some(menu.id))
                         .map(Entry::Setting),
                 );
             }
@@ -648,7 +648,7 @@ impl App {
         entries[self.table.selected().unwrap_or(0).min(entries.len() - 1)]
     }
 
-    fn open_menu(&mut self, menu: &'static AgentMenu) {
+    fn open_menu(&mut self, menu: &'static Submenu) {
         self.main_row = self.table.selected().unwrap_or(0);
         self.menu = Some(menu);
         self.table = TableState::default().with_selected(0);
@@ -725,11 +725,16 @@ impl App {
     fn show_commands(&mut self) {
         let settings: Vec<(String, String)> = SETTINGS
             .iter()
-            .map(|s| {
+            .filter_map(|s| {
                 let value = self.cfg.effective(s.key).0;
                 // An empty variable counts as unset; "," is an empty list too.
-                let value = if value.is_empty() { ",".into() } else { value };
-                (s.key.to_string(), value)
+                // Other settings are only empty when nothing sets them.
+                let value = match s.kind {
+                    _ if !value.is_empty() => value,
+                    Kind::Forwards(_) | Kind::Devices => ",".into(),
+                    _ => return None,
+                };
+                Some((s.key.to_string(), value))
             })
             .collect();
         match Commands::load(&self.cfg.dir, &settings) {
@@ -792,7 +797,7 @@ impl App {
             KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('r')
         );
         match self.selected() {
-            Entry::Agent(menu) if open => self.open_menu(menu),
+            Entry::Menu(menu) if open => self.open_menu(menu),
             Entry::Secret(_) if open => {
                 self.mode = Mode::Edit(String::new());
                 self.status = None;
@@ -913,7 +918,7 @@ impl App {
                         self.mode = Mode::List;
                         return;
                     }
-                    Entry::Agent(_) => return,
+                    Entry::Menu(_) => return,
                 };
                 let value = typed;
                 if value.is_empty() {
@@ -944,13 +949,14 @@ impl App {
         let s = match entry {
             Entry::Setting(s) => s,
             Entry::Secret(_) => return "all directories".dim(),
-            Entry::Agent(_) => return Span::raw(""),
+            Entry::Menu(_) => return Span::raw(""),
         };
         match self.cfg.effective(s.key).1 {
             Source::Dir => Span::raw(""),
             Source::Default => "default".dim(),
             Source::Global => "defaults.conf".dim(),
             Source::Env(var) => format!("${var} overrides").yellow(),
+            Source::Git(which) => which.dim(),
         }
     }
 
@@ -971,7 +977,32 @@ impl App {
                 return Line::from("set".bold());
             }
             Entry::Secret(_) => return Line::from("not set".dim()),
-            Entry::Agent(menu) => {
+            Entry::Menu(menu) if menu.secrets.is_empty() => {
+                // The values of its settings, e.g. "Name <email>" for git.
+                let values: Vec<String> = SETTINGS
+                    .iter()
+                    .filter(|s| s.menu == Some(menu.id))
+                    .map(|s| self.cfg.effective(s.key).0)
+                    .collect();
+                let text = match values.as_slice() {
+                    [name, email] if menu.id == "git" && !email.is_empty() => {
+                        format!("{name} <{email}>").trim().to_string()
+                    }
+                    _ => values.join(" ").trim().to_string(),
+                };
+                let text = if text.is_empty() { "none".into() } else { text };
+                let room = max.saturating_sub(2);
+                let text = if text.chars().count() > room {
+                    text.chars()
+                        .take(room.saturating_sub(1))
+                        .collect::<String>()
+                        + "…"
+                } else {
+                    text
+                };
+                return Line::from(format!("{text} ▸").dim());
+            }
+            Entry::Menu(menu) => {
                 let set: Vec<&str> = menu
                     .secrets
                     .iter()
@@ -1020,7 +1051,7 @@ impl App {
     fn row(&self, entry: Entry, value: Line<'static>) -> Row<'static> {
         let (label, sudo) = match entry {
             Entry::Setting(s) => (s.label, s.sudo),
-            Entry::Agent(menu) => (menu.label, false),
+            Entry::Menu(menu) => (menu.label, false),
             Entry::Secret(secret) => (secret.label, false),
         };
         let sudo = if sudo {
@@ -1048,20 +1079,13 @@ impl App {
             }
             _ => match self.selected() {
                 Entry::Setting(s) => s,
-                Entry::Agent(menu) => {
-                    let keys: Vec<&str> = menu.secrets.iter().map(|s| s.label).collect();
-                    return Text::from(vec![
-                        Line::from(format!(
-                            "{}: its keys ({}), and how it runs in the VM.",
-                            menu.label,
-                            keys.join(", ")
-                        )),
-                        Line::from(
-                            "The keys are the same for every directory; the rest is set \
-                             like the other settings."
-                                .dim(),
-                        ),
-                    ]);
+                Entry::Menu(menu) => {
+                    let mut first = format!("{}: {}", menu.label, menu.help);
+                    if !menu.secrets.is_empty() {
+                        let keys: Vec<&str> = menu.secrets.iter().map(|s| s.label).collect();
+                        first += &format!(" (keys: {})", keys.join(", "));
+                    }
+                    return Text::from(vec![Line::from(first + ".")]);
                 }
                 Entry::Secret(secret) => {
                     let path = tilde(&secret.path(&self.cfg.home));
@@ -1083,10 +1107,10 @@ impl App {
             },
         };
         let (default, from) = self.cfg.inherited(s.key);
-        let from = if from == Source::Global {
-            "from defaults.conf"
-        } else {
-            "built in"
+        let from = match from {
+            Source::Global => "from defaults.conf".to_string(),
+            Source::Git(which) => format!("from your {which}"),
+            _ => "built in".to_string(),
         };
         let mut lines = vec![Line::from(format!("{}.", capitalized(s.help)))];
         let note = match s.kind {

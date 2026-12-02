@@ -139,7 +139,7 @@ in
     CODEX_HOME = "/var/lib/chbox/codex";
   };
 
-  # Per-launch data from run.sh: settings, the keys, git-name, git-email,
+  # Per-launch data from run.sh: settings (with the git identity), the keys,
   # repo-path and the port forwards.
   fileSystems."/run/chbox" = {
     device = "chbox";
@@ -242,11 +242,12 @@ in
     if [ -z "''${TMUX-}" ] && [ "$(tty)" = /dev/hvc0 ]; then
       # The settings, as resolved on the host.
       setting() { sed -n "s/^$1=//p" /run/chbox/settings; }
-      if [ -s /run/chbox/git-name ]; then
-        export GIT_AUTHOR_NAME=$(< /run/chbox/git-name) GIT_COMMITTER_NAME=$(< /run/chbox/git-name)
+      git_name=$(setting GIT_NAME) git_email=$(setting GIT_EMAIL)
+      if [ -n "$git_name" ]; then
+        export GIT_AUTHOR_NAME=$git_name GIT_COMMITTER_NAME=$git_name
       fi
-      if [ -s /run/chbox/git-email ]; then
-        export GIT_AUTHOR_EMAIL=$(< /run/chbox/git-email) GIT_COMMITTER_EMAIL=$(< /run/chbox/git-email)
+      if [ -n "$git_email" ]; then
+        export GIT_AUTHOR_EMAIL=$git_email GIT_COMMITTER_EMAIL=$git_email
       fi
       repo=$(< /run/chbox/repo-path)
       # chbox's keys win over what's there; CLAUDE.md is chbox's alone.

@@ -383,8 +383,9 @@ jail --bind "$statedir" "$statedir" -- virtiofsd \
   --sandbox=none \
   --log-level=error
 
-# Per-launch data for the guest (settings, keys, git identity), read-only at
-# /run/chbox. Lives in $rundir, which only the invoking user can read.
+# Per-launch data for the guest (settings with the git identity, keys),
+# read-only at /run/chbox. Lives in $rundir, which only the invoking user
+# can read.
 mkdir -m 700 "$rundir/guest"
 printf '%s\n' "$settings" > "$rundir/guest/settings"
 # The agents' keys, the same for every directory (set in the menu).
@@ -428,8 +429,6 @@ elif [ -n "$claude_needs_login" ]; then
   echo "       directory). To skip that, set a 'claude setup-token' token or an API" >&2
   echo "       key in the menu (chbox -m, Claude Code)." >&2
 fi
-git config --get user.name > "$rundir/guest/git-name" || true
-git config --get user.email > "$rundir/guest/git-email" || true
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.

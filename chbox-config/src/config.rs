@@ -24,6 +24,8 @@ pub enum Kind {
     Devices,
     /// One of a few words, which the menu cycles through.
     Choice(&'static [&'static str]),
+    /// A line of text.
+    Text,
 }
 
 /// Which way port forwards go.
@@ -50,6 +52,7 @@ impl Kind {
             Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
             Kind::Devices => pci::parse_addrs(v).is_ok(),
             Kind::Choice(values) => values.contains(&v),
+            Kind::Text => !v.is_empty() && v.trim() == v && !v.contains(char::is_control),
         }
     }
 }
@@ -166,8 +169,8 @@ pub struct Setting {
     pub kind: Kind,
     /// Enabling it makes chbox use sudo; the menu marks it.
     pub sudo: bool,
-    /// The agent (its command) whose submenu has it, instead of the main list.
-    pub agent: Option<&'static str>,
+    /// The submenu (its id) that has it, instead of the main list.
+    pub menu: Option<&'static str>,
 }
 
 pub const ON_OFF: &[&str] = &["on", "off"];
@@ -185,7 +188,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "claude",
         kind: Kind::Choice(AGENTS),
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "CPUS",
@@ -194,7 +197,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "4",
         kind: Kind::Count,
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "MEMORY",
@@ -203,7 +206,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "8G",
         kind: Kind::Size,
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "NESTED",
@@ -213,7 +216,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "on",
         kind: Kind::Choice(ON_OFF),
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "FORWARD_TO_VM",
@@ -223,7 +226,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Forwards(Dir::ToVm),
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "FORWARD_TO_HOST",
@@ -234,7 +237,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Forwards(Dir::ToHost),
         sudo: false,
-        agent: None,
+        menu: None,
     },
     Setting {
         key: "PCI_DEVICES",
@@ -244,7 +247,7 @@ pub const SETTINGS: &[Setting] = &[
         default: "",
         kind: Kind::Devices,
         sudo: true,
-        agent: None,
+        menu: None,
     },
     note("CLAUDE_NOTE", "claude"),
     prompts("CLAUDE_PROMPTS", "claude"),
@@ -252,6 +255,26 @@ pub const SETTINGS: &[Setting] = &[
     prompts("CODEX_PROMPTS", "codex"),
     note("OPENCODE_NOTE", "opencode"),
     prompts("OPENCODE_PROMPTS", "opencode"),
+    Setting {
+        key: "GIT_NAME",
+        label: "Name",
+        help: "the name on commits made in the VM, by default the user.name your git \
+               config has for this directory (its .git/config, else the global one)",
+        default: "",
+        kind: Kind::Text,
+        sudo: false,
+        menu: Some("git"),
+    },
+    Setting {
+        key: "GIT_EMAIL",
+        label: "Email",
+        help: "the email on commits made in the VM, by default the user.email your git \
+               config has for this directory (its .git/config, else the global one)",
+        default: "",
+        kind: Kind::Text,
+        sudo: false,
+        menu: Some("git"),
+    },
 ];
 
 const fn note(key: &'static str, agent: &'static str) -> Setting {
@@ -264,7 +287,7 @@ const fn note(key: &'static str, agent: &'static str) -> Setting {
         default: "on",
         kind: Kind::Choice(ON_OFF),
         sudo: false,
-        agent: Some(agent),
+        menu: Some(agent),
     }
 }
 
@@ -277,7 +300,7 @@ const fn prompts(key: &'static str, agent: &'static str) -> Setting {
         default: "skip",
         kind: Kind::Choice(&["skip", "ask"]),
         sudo: false,
-        agent: Some(agent),
+        menu: Some(agent),
     }
 }
 
@@ -345,28 +368,43 @@ impl Secret {
     }
 }
 
-/// An agent's submenu: its keys, and the settings for it.
-pub struct AgentMenu {
-    pub agent: &'static str,
+/// A submenu of the main list: keys, then the settings that name it.
+pub struct Submenu {
+    /// For an agent, its command.
+    pub id: &'static str,
     pub label: &'static str,
+    pub help: &'static str,
     pub secrets: &'static [&'static Secret],
 }
 
-pub const AGENT_MENUS: &[AgentMenu] = &[
-    AgentMenu {
-        agent: "claude",
+const AGENT_HELP: &str = "its keys, and how it runs in the VM. The keys are the same \
+                          for every directory; the rest is set like the other settings";
+
+pub const SUBMENUS: &[Submenu] = &[
+    Submenu {
+        id: "claude",
         label: "Claude Code",
+        help: AGENT_HELP,
         secrets: &[&CLAUDE_TOKEN, &ANTHROPIC_KEY],
     },
-    AgentMenu {
-        agent: "codex",
+    Submenu {
+        id: "codex",
         label: "Codex",
+        help: AGENT_HELP,
         secrets: &[&OPENAI_KEY],
     },
-    AgentMenu {
-        agent: "opencode",
+    Submenu {
+        id: "opencode",
         label: "opencode",
+        help: AGENT_HELP,
         secrets: &[&ANTHROPIC_KEY, &OPENAI_KEY],
+    },
+    Submenu {
+        id: "git",
+        label: "Git",
+        help: "who commits in the VM: the name and email git uses there, by default \
+               the ones your git config has for this directory",
+        secrets: &[],
     },
 ];
 
@@ -397,7 +435,9 @@ impl Setting {
     /// `v` (valid) for display.
     pub fn display(&self, v: &str) -> String {
         match self.kind {
-            Kind::Forwards(_) | Kind::Devices if v.trim().is_empty() => "none".to_string(),
+            Kind::Forwards(_) | Kind::Devices | Kind::Text if v.trim().is_empty() => {
+                "none".to_string()
+            }
             Kind::Forwards(dir) => {
                 join_forwards(&parse_forwards(v, dir).unwrap_or_default(), false)
             }
@@ -536,6 +576,8 @@ pub enum Source {
     Dir,
     /// The environment variable's name.
     Env(String),
+    /// Git config, for the settings that default to it: which one.
+    Git(String),
 }
 
 pub struct Config {
@@ -551,6 +593,9 @@ pub struct Config {
     pub extra: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub warnings: Vec<String>,
+    /// Settings that default to git config: their value there, and which
+    /// config it is. Filled by `read_git`.
+    pub from_git: BTreeMap<String, (String, String)>,
 }
 
 impl Config {
@@ -586,17 +631,48 @@ impl Config {
             extra: own.extra,
             env,
             warnings,
+            from_git: BTreeMap::new(),
         })
     }
 
-    /// What the directory inherits: from defaults.conf or built in.
+    /// What the directory inherits: from defaults.conf, git config or built in.
     pub fn inherited(&self, key: &str) -> (String, Source) {
-        match self.global.get(key) {
-            Some(v) => (v.clone(), Source::Global),
-            None => (
+        if let Some(v) = self.global.get(key) {
+            (v.clone(), Source::Global)
+        } else if let Some((v, which)) = self.from_git.get(key) {
+            (v.clone(), Source::Git(which.clone()))
+        } else {
+            (
                 setting(key).map_or("", |s| s.default).to_string(),
                 Source::Default,
-            ),
+            )
+        }
+    }
+
+    /// Reads the git identity the directory has (its repo's config, else the
+    /// global one), which GIT_NAME and GIT_EMAIL default to.
+    pub fn read_git(&mut self) {
+        for (key, name) in [("GIT_NAME", "user.name"), ("GIT_EMAIL", "user.email")] {
+            let out = std::process::Command::new("git")
+                .args(["config", "--show-scope", "--get", name])
+                .current_dir(&self.dir)
+                .stderr(std::process::Stdio::null())
+                .output();
+            let Ok(out) = out else { continue };
+            let text = String::from_utf8_lossy(&out.stdout);
+            let Some((scope, value)) = text.trim_end_matches('\n').split_once('\t') else {
+                continue;
+            };
+            let which = match scope {
+                "local" | "worktree" => "repo's git config",
+                "global" => "global git config",
+                "system" => "system git config",
+                _ => "git config",
+            };
+            if setting(key).is_some_and(|s| s.check(value).is_ok()) {
+                self.from_git
+                    .insert(key.to_string(), (value.to_string(), which.to_string()));
+            }
         }
     }
 
@@ -674,6 +750,7 @@ impl Config {
                 Source::Global => self.global_path.display().to_string(),
                 Source::Dir => self.dir_path.display().to_string(),
                 Source::Env(var) => format!("${var}"),
+                Source::Git(which) => which,
             };
             writeln!(out, "{:<14} {:<8} {source}", s.key, s.display(&value)).unwrap();
         }
@@ -707,10 +784,10 @@ mod tests {
         );
         OPENAI_KEY.remove(&home).unwrap();
         assert!(!OPENAI_KEY.is_set(&home));
-        // Every agent setting is in a submenu that exists.
+        // Every submenu setting is in a submenu that exists.
         for s in SETTINGS {
-            if let Some(agent) = s.agent {
-                assert!(AGENT_MENUS.iter().any(|m| m.agent == agent), "{}", s.key);
+            if let Some(id) = s.menu {
+                assert!(SUBMENUS.iter().any(|m| m.id == id), "{}", s.key);
             }
         }
     }
