@@ -25,88 +25,75 @@ let
   sandboxNote = pkgs.writeShellScript "chbox-note" ''
     setting() { sed -n "s/^$1=//p" /run/chbox/settings; }
     cat <<'EOF'
-    # Running in chbox
+    # chbox
+    You run in a chbox VM, sandboxed from the user's host.
 
-    You run in a chbox VM, sandboxed from the host. The user works on the host.
+    ## Project directory
+    - Shared from the host at the same path; your files there are the user's.
+    - Read-only even for root, as the host's git runs code from them:
+      `.git/hooks`, `.git/config` and its includes, `core.hooksPath`,
+      submodules' hooks and config. Ask the user for git config changes or hooks.
 
-    ## The project directory
-    - It's shared from the host at the same path; your files there are the user's
-      on the host.
-    - `.git/hooks`, `.git/config` (and what it includes, `core.hooksPath`,
-      submodules' hooks and config) are read-only, even for root: the host's git
-      would run code from them. `git config` writes and installing hooks fail;
-      ask the user to do them on the host. Commits, branches etc. work.
+    ## Persistence
+    Only the project directory and /var/lib/chbox (agent logins, sessions,
+    memory) survive `vm-poweroff`; the rest, home and /tmp included, is RAM.
+    Get tools with `nix shell`/`nix run`, don't install them.
 
-    ## What persists
-    Only the project directory and the agents' state (/var/lib/chbox: logins,
-    sessions, settings, memory) survive `vm-poweroff`. The rest of the VM, your
-    home directory and /tmp included, is in RAM and gone after it: put what
-    should last in the project directory, and get tools with `nix shell` or
-    `nix run` instead of installing them.
-
-    ## The host and the network
-    - You have none of the user's credentials: no SSH keys, no GitHub (`gh`)
-      login, no cloud logins. Git over SSH fails ("Host key verification
-      failed"); public HTTPS fetches work. Leave pushing, PRs and anything that
-      needs the user's accounts to the user, or ask them to run it.
-    - The internet is reachable; the host, its LAN and other private addresses
-      are not, except through the port forwards below.
+    ## Host and network
+    - None of the user's credentials (SSH keys, `gh`, cloud): git over SSH
+      fails, HTTPS fetches work. Leave pushes, PRs etc. to the user.
+    - Internet only: the host, its LAN and private addresses are blocked,
     EOF
     to_vm=$(setting FORWARD_TO_VM) to_host=$(setting FORWARD_TO_HOST)
     if [ -z "$to_vm$to_host" ]; then
-      echo "- No port forwards are set. The user can add them in chbox's settings"
-      echo "  (FORWARD_TO_VM, FORWARD_TO_HOST), for the next boot."
+      echo "  and no ports are forwarded (the user can set FORWARD_TO_VM and"
+      echo "  FORWARD_TO_HOST for the next boot)."
     else
-      echo "- Port forwards (changes take effect on the next boot):"
+      echo "  except these forwards (set at boot):"
       for f in $to_vm; do
         addr=''${f%%/*} ports=''${f#*/}
-        echo "  - port ''${ports%%:*} on the host ($addr) goes to localhost:''${ports##*:} here:"
-        echo "    listen on 127.0.0.1:''${ports##*:} (or 0.0.0.0)"
+        echo "  - host $addr:''${ports%%:*} -> 127.0.0.1:''${ports##*:} here (listen there)"
       done
       for f in $to_host; do
         ports=''${f#*/}
-        echo "  - localhost:''${ports##*:} here goes to the host's localhost:''${ports%%:*}"
+        echo "  - localhost:''${ports##*:} here -> host localhost:''${ports%%:*}"
       done
     fi
     if [ -s /run/chbox/pci-devices ]; then
       echo
-      echo "## PCI devices from the host"
-      echo "Passed through with vfio-pci (the host can't use them while the VM runs):"
+      echo "## PCI passthrough (vfio-pci, the host can't use them meanwhile)"
       while IFS=$'\t' read -r host_addr ids class name; do
         here=
         for dev in /sys/bus/pci/devices/*; do
           [ "$(< "$dev/vendor"):$(< "$dev/device")" = "0x''${ids%:*}:0x''${ids#*:}" ] \
             && here+=" ''${dev##*/}"
         done
-        echo "- $name ($class, $ids), host address $host_addr, here at''${here:- an unknown address}"
+        echo "- $name ($class, $ids): host $host_addr, here''${here:- unknown}"
       done < /run/chbox/pci-devices
     fi
     cat <<'EOF'
 
     ## Nix
-    - This VM has no Nix store of its own: /nix/store is the host's (read-only) and
-      every Nix command uses the host's daemon, as an untrusted user. Builds run on
-      the host and their results appear here right away. NixOS integration tests run
-      on the host's KVM.
-    - Build logs: `nix build -L` while building, `nix log <drv>` afterwards.
-    - A failing NixOS test keeps nothing. To get its log, screenshots and files the
-      test script copied out, build a variant that always succeeds:
+    - /nix/store is the host's (read-only); Nix commands use the host's daemon as
+      an untrusted user, so builds, and NixOS tests on its KVM, run on the host.
+    - Logs: `nix build -L`, afterwards `nix log <drv>`.
+    - A failing NixOS test keeps nothing. For its log, screenshots and copied-out
+      files, build a variant that always succeeds:
       ```nix
       pkgs.runCommand "''${test.name}-debug" { requiredSystemFeatures = [ "kvm" "nixos-test" ]; } '''
         mkdir -p $out
         ''${test.driver}/bin/nixos-test-driver -o $out > $out/log 2>&1 || echo $? > $out/failed
       '''
       ```
-    - `driverInteractive` runs the test VMs inside this VM: fine for simple tests,
-      impractical for tests that use virtualisation themselves.
-    - Don't collect garbage (`nix-collect-garbage`, `nix store gc`, `nix-store
-      --delete`): it would delete unused paths from the host's store.
-    - Never search the whole filesystem (`find /` and the like): /nix/store is
-      shared from the host over virtiofs, and walking it exhausts the host's file
-      descriptors. Every program then fails with "cannot open shared object file:
-      Error 23". To recover, push the inode cache out with memory pressure from
-      bash alone (`s=x; for ((i=0;i<30;i++)); do s=$s$s; done; unset s`, about
-      1 GB), then `sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches'`.
+    - `driverInteractive` runs test VMs here: fine for simple tests, not for ones
+      that use virtualisation themselves.
+    - Never collect garbage (`nix-collect-garbage`, `nix store gc`, `nix-store
+      --delete`): it deletes from the host's store.
+    - Never walk the whole filesystem (`find /` etc.): walking the store (virtiofs)
+      exhausts the host's file descriptors, and every program fails with "cannot
+      open shared object file: Error 23". Recover with memory pressure from bash
+      alone, `s=x; for ((i=0;i<30;i++)); do s=$s$s; done; unset s` (~1 GB), then
+      `sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches'`.
     EOF
   '';
 

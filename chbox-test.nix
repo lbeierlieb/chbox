@@ -73,11 +73,11 @@ let
     check "opencode's sandbox note" test -s ~/.config/opencode/AGENTS.md
     note=$CLAUDE_CONFIG_DIR/CLAUDE.md
     check "the note has the forward to the VM" \
-      grep -qF "port 8003 on the host (127.0.0.1) goes to localhost:7003 here" "$note"
+      grep -qF "host 127.0.0.1:8003 -> 127.0.0.1:7003 here" "$note"
     check "the note has the forward to the host" \
-      grep -qF "localhost:7001 here goes to the host's localhost:7001" "$note"
+      grep -qF "localhost:7001 here -> host localhost:7001" "$note"
     if [ -n "$pci_id" ]; then
-      check "the note has the PCI device" grep -q "^- .*:''${pci_id#0x}), host address" "$note"
+      check "the note has the PCI device" grep -q "^- .*:''${pci_id#0x}): host " "$note"
     else
       check "the note has no PCI devices" sh -c "! grep -q '^## PCI' '$note'"
     fi
