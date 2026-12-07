@@ -64,7 +64,7 @@ jobs:
             echo "Update flake.lock and Cargo.lock"
             echo
             grep -E "^(• Updated input|    '|  → )" "$RUNNER_TEMP/flake.log" || true
-            grep -E '^ +(Updating|Adding|Removing|Downgrading) ' "$RUNNER_TEMP/cargo.log" \
+            grep -E '^ +(Updating|Adding|Removing|Downgrading) [^ ]+ v' "$RUNNER_TEMP/cargo.log" \
               | sed 's/^ *//' || true
           } > "$RUNNER_TEMP/message"
           git commit -a -F "$RUNNER_TEMP/message"
