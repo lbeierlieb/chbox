@@ -333,7 +333,7 @@ pub const CLAUDE_TOKEN: Secret = Secret {
     label: "Claude token",
     short: "token",
     help: "a long-lived login for your Claude subscription, from 'claude \
-           setup-token' (on the host or in the VM). Without one, log in in the VM, \
+           setup-token' (e.g. run in the VM). Without one, log in in the VM, \
            once per directory",
 };
 pub const ANTHROPIC_KEY: Secret = Secret {

@@ -407,34 +407,12 @@ for key in anthropic-api-key openai-api-key; do
 done
 token=$(read_key claude-token)
 # A token from the environment, if the account has nothing for Claude.
+# Without either, Claude asks to log in in the VM, once per directory.
 if [ -z "$token" ] && [ -n "$keydir" ] && [ ! -s "$rundir/guest/anthropic-api-key" ]; then
   token=${CLAUDE_CODE_OAUTH_TOKEN-}
 fi
-# First run with Claude and no key for it in the account: create a
-# long-lived token on the host and keep it there for next time.
-claude_needs_login=
-if [ -z "$token" ] && [ -n "$keydir" ] && [ "${cfg[AGENT]}" = claude ] &&
-  [ ! -s "$rundir/guest/anthropic-api-key" ]; then
-  claude_needs_login=1
-fi
-if [ -n "$claude_needs_login" ] && [ -t 0 ] && [ -z "$dry" ]; then
-  # Ask first: setup-token's login screen is hard to back out of.
-  read -rp "chbox: no Claude token in the account ${cfg[ACCOUNT]} yet. Create one now with 'claude setup-token'? [Y/n] " answer
-  if [[ ! $answer =~ ^[Nn] ]] && claude setup-token; then
-    read -rsp "chbox: paste the token shown above (empty to skip): " token
-    echo >&2
-    if [ -n "$token" ]; then
-      (umask 077; mkdir -p "$keydir"; printf '%s\n' "$token" > "$keydir/claude-token")
-      echo "chbox: saved to $keydir/claude-token" >&2
-    fi
-  fi
-fi
 if [ -n "$token" ]; then
   (umask 077; printf '%s\n' "$token" > "$rundir/guest/claude-token")
-elif [ -n "$claude_needs_login" ]; then
-  echo "chbox: no Claude token, Claude will ask you to log in in the VM (once per" >&2
-  echo "       directory). To skip that, set a 'claude setup-token' token or an API" >&2
-  echo "       key in the menu (chbox -m, Claude Code)." >&2
 fi
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
 # For the guest's relays: the VM ports vsock connections go to, and per
