@@ -6,6 +6,8 @@ with that directory shared into it at the same path, and starts Claude Code,
 Codex or opencode inside. The agent can run anything without asking: the VM is
 the sandbox, not the agent's permission prompts.
 
+![chbox: the settings menu, booting the VM, and Claude Code inside it](docs/demo.gif)
+
 ```
 cd ~/git/my-project
 nix run github:lbeierlieb/chbox
