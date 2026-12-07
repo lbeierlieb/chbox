@@ -29,6 +29,7 @@ Settings come from (later wins): built-in defaults,
 {0}/dirs/, and CHBOX_<KEY> environment variables.
 The agents' logins, sessions and settings persist per directory, under
 {0}/state/.
+The agents' keys are per account (see ACCOUNT), in {0}/accounts/<name>/.
 ",
         home.display()
     );
@@ -70,6 +71,7 @@ fn run() -> Result<ExitCode, String> {
             let c = load()?;
             print_warnings(&c);
             c.check_combination()?;
+            c.check_account()?;
             for s in SETTINGS {
                 let mut value = s.resolved(&c.effective(s.key).0);
                 if s.kind == Kind::Devices && !value.is_empty() {

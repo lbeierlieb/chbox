@@ -5,8 +5,9 @@
 #     forwards, the firewall and PCI passthrough (of a NIC QEMU emulates), as
 #     seen from inside; the file ownership, the forward to the VM, the lock and
 #     the device's driver, from outside; vm-poweroff.
-#  2. AGENT=claude, with other settings: the state from boot 1 is still
-#     there, and Claude started as configured.
+#  2. AGENT=claude, with other settings and another account: the state from
+#     boot 1 is still there, the VM has the other account's keys, and Claude
+#     started as configured.
 #
 # chbox runs in tmux as a normal user, as on a real host. The test types into
 # the VM's console; scripts in the store (which the VM shares) do the checks
@@ -86,6 +87,8 @@ let
     }
     check "Claude started, with permission prompts" started "claude; exec bash"
     check "no sandbox note for Claude" test ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+    check "the other account's keys, and only those" sh -c \
+      'grep -qx work-token /run/chbox/claude-token && ! ls /run/chbox/*-api-key'
     echo done >> "$results"
   '';
 in
@@ -181,11 +184,12 @@ pkgs.testers.runNixOSTest {
         alice("""
           git config --global user.email test@example.com
           git init -q ${proj} && cd ${proj} && git config user.name 'Test User'
-          mkdir -p ~/.config/chbox && cd ~/.config/chbox
+          mkdir -p ~/.config/chbox/accounts/default && cd ~/.config/chbox/accounts
           (umask 077
-           echo claude-fake-token > claude-token
-           echo anthropic-fake-key-0123456789 > anthropic-api-key
-           echo openai-fake-key > openai-api-key)
+           echo claude-fake-token > default/claude-token
+           echo anthropic-fake-key-0123456789 > default/anthropic-api-key
+           echo openai-fake-key > default/openai-api-key
+           mkdir work && echo work-token > work/claude-token)
         """)
         conf = alice("cd ${proj} && chbox --config-path").strip()
         settings = [
@@ -226,7 +230,7 @@ pkgs.testers.runNixOSTest {
         assert nic_driver() == "e1000e", "the PCI device was not given back"
 
     with subtest("second boot"):
-        boot("CHBOX_AGENT=claude CHBOX_CLAUDE_PROMPTS=ask CHBOX_CLAUDE_NOTE=off")
+        boot("CHBOX_AGENT=claude CHBOX_CLAUDE_PROMPTS=ask CHBOX_CLAUDE_NOTE=off CHBOX_ACCOUNT=work")
         # The guest's tmux status line, then a shell in a new window.
         wait_screen("[main]")
         type_in("C-b", "c")

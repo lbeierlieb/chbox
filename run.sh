@@ -388,37 +388,44 @@ jail --bind "$statedir" "$statedir" -- virtiofsd \
 # can read.
 mkdir -m 700 "$rundir/guest"
 printf '%s\n' "$settings" > "$rundir/guest/settings"
-# The agents' keys, the same for every directory (set in the menu).
-confdir=${XDG_CONFIG_HOME:-$HOME/.config}/chbox
+# The agents' keys, from the directory's account (set in the menu); none
+# means no keys.
+keydir=
+if [ "${cfg[ACCOUNT]}" != none ]; then
+  keydir=${XDG_CONFIG_HOME:-$HOME/.config}/chbox/accounts/${cfg[ACCOUNT]}
+fi
 read_key() {
-  [ -s "$confdir/$1" ] || return 0
-  if [ -n "$(find "$confdir/$1" -perm /077)" ]; then
-    echo "chbox: warning: $confdir/$1 is accessible by other users, chmod 600 it" >&2
+  [ -n "$keydir" ] && [ -s "$keydir/$1" ] || return 0
+  if [ -n "$(find "$keydir/$1" -perm /077)" ]; then
+    echo "chbox: warning: $keydir/$1 is accessible by other users, chmod 600 it" >&2
   fi
-  cat "$confdir/$1"
+  cat "$keydir/$1"
 }
 for key in anthropic-api-key openai-api-key; do
   value=$(read_key "$key")
   [ -z "$value" ] || (umask 077; printf '%s\n' "$value" > "$rundir/guest/$key")
 done
-tokenfile=$confdir/claude-token
-token=${CLAUDE_CODE_OAUTH_TOKEN:-$(read_key claude-token)}
-# First run with Claude and no key for it: create a long-lived token on the
-# host and keep it for next time.
+token=$(read_key claude-token)
+# A token from the environment, if the account has nothing for Claude.
+if [ -z "$token" ] && [ -n "$keydir" ] && [ ! -s "$rundir/guest/anthropic-api-key" ]; then
+  token=${CLAUDE_CODE_OAUTH_TOKEN-}
+fi
+# First run with Claude and no key for it in the account: create a
+# long-lived token on the host and keep it there for next time.
 claude_needs_login=
-if [ -z "$token" ] && [ "${cfg[AGENT]}" = claude ] && [ ! -s "$rundir/guest/anthropic-api-key" ]; then
+if [ -z "$token" ] && [ -n "$keydir" ] && [ "${cfg[AGENT]}" = claude ] &&
+  [ ! -s "$rundir/guest/anthropic-api-key" ]; then
   claude_needs_login=1
 fi
 if [ -n "$claude_needs_login" ] && [ -t 0 ] && [ -z "$dry" ]; then
   # Ask first: setup-token's login screen is hard to back out of.
-  read -rp "chbox: no Claude token yet. Create one now with 'claude setup-token'? [Y/n] " answer
+  read -rp "chbox: no Claude token in the account ${cfg[ACCOUNT]} yet. Create one now with 'claude setup-token'? [Y/n] " answer
   if [[ ! $answer =~ ^[Nn] ]] && claude setup-token; then
     read -rsp "chbox: paste the token shown above (empty to skip): " token
     echo >&2
     if [ -n "$token" ]; then
-      mkdir -p "$confdir"
-      (umask 077; printf '%s\n' "$token" > "$tokenfile")
-      echo "chbox: saved to $tokenfile" >&2
+      (umask 077; mkdir -p "$keydir"; printf '%s\n' "$token" > "$keydir/claude-token")
+      echo "chbox: saved to $keydir/claude-token" >&2
     fi
   fi
 fi

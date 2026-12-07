@@ -24,6 +24,8 @@ pub enum Kind {
     Devices,
     /// One of a few words, which the menu cycles through.
     Choice(&'static [&'static str]),
+    /// The account whose keys the agents get, see `account_dir`.
+    Account,
     /// A line of text.
     Text,
 }
@@ -52,6 +54,7 @@ impl Kind {
             Kind::Forwards(dir) => parse_forwards(v, dir).is_ok(),
             Kind::Devices => pci::parse_addrs(v).is_ok(),
             Kind::Choice(values) => values.contains(&v),
+            Kind::Account => v == NO_ACCOUNT || account_name(v),
             Kind::Text => !v.is_empty() && v.trim() == v && !v.contains(char::is_control),
         }
     }
@@ -249,6 +252,17 @@ pub const SETTINGS: &[Setting] = &[
         sudo: false,
         menu: None,
     },
+    Setting {
+        key: "ACCOUNT",
+        label: "Account",
+        help: "whose keys the agents get (e.g. company or private): default, an account \
+               you created, or none for no keys (log in in the VM instead). The keys \
+               are in the agents' submenus",
+        default: DEFAULT_ACCOUNT,
+        kind: Kind::Account,
+        sudo: false,
+        menu: None,
+    },
     note("CLAUDE_NOTE", "claude"),
     prompts("CLAUDE_PROMPTS", "claude"),
     note("CODEX_NOTE", "codex"),
@@ -304,8 +318,8 @@ const fn prompts(key: &'static str, agent: &'static str) -> Setting {
     }
 }
 
-/// A key or token for the agents, the same for every directory: a file of
-/// its own in the config home, only readable by the user.
+/// A key or token for the agents: a file of its own in an account's
+/// directory (see `account_dir`), only readable by the user.
 pub struct Secret {
     pub file: &'static str,
     pub label: &'static str,
@@ -338,20 +352,66 @@ pub const OPENAI_KEY: Secret = Secret {
            by opencode",
 };
 
+/// Accounts are sets of keys for directories to choose from, each a directory
+/// under accounts/ in the config home. Directories use `default` unless they
+/// choose another; it may not exist yet (no keys).
+pub const DEFAULT_ACCOUNT: &str = "default";
+/// ACCOUNT=none: no keys at all.
+pub const NO_ACCOUNT: &str = "none";
+
+/// Whether `s` can name an account: a plain word (it's a directory name).
+pub fn account_name(s: &str) -> bool {
+    s != NO_ACCOUNT
+        && s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Where an account's keys are; none for ACCOUNT=none.
+pub fn account_dir(home: &Path, account: &str) -> Option<PathBuf> {
+    (account != NO_ACCOUNT).then(|| home.join("accounts").join(account))
+}
+
+/// The accounts there are: default, then the ones under accounts/.
+pub fn accounts(home: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.join("accounts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| account_name(n) && n != DEFAULT_ACCOUNT)
+        .collect();
+    names.sort();
+    names.insert(0, DEFAULT_ACCOUNT.to_string());
+    names
+}
+
+/// Creates an account's directory, only accessible by the user.
+pub fn create_account(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 impl Secret {
-    pub fn path(&self, home: &Path) -> PathBuf {
-        home.join(self.file)
+    /// In `dir`, the account's directory.
+    pub fn path(&self, dir: &Path) -> PathBuf {
+        dir.join(self.file)
     }
 
-    pub fn is_set(&self, home: &Path) -> bool {
-        fs::metadata(self.path(home)).is_ok_and(|m| m.len() > 0)
+    pub fn is_set(&self, dir: &Path) -> bool {
+        fs::metadata(self.path(dir)).is_ok_and(|m| m.len() > 0)
     }
 
-    pub fn save(&self, home: &Path, value: &str) -> io::Result<()> {
+    pub fn save(&self, dir: &Path, value: &str) -> io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        fs::create_dir_all(home)?;
-        let path = self.path(home);
+        create_account(dir)?;
+        let path = self.path(dir);
         let tmp = path.with_extension("tmp");
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -363,8 +423,8 @@ impl Secret {
         fs::rename(&tmp, &path)
     }
 
-    pub fn remove(&self, home: &Path) -> io::Result<()> {
-        fs::remove_file(self.path(home))
+    pub fn remove(&self, dir: &Path) -> io::Result<()> {
+        fs::remove_file(self.path(dir))
     }
 }
 
@@ -377,8 +437,9 @@ pub struct Submenu {
     pub secrets: &'static [&'static Secret],
 }
 
-const AGENT_HELP: &str = "its keys, and how it runs in the VM. The keys are the same \
-                          for every directory; the rest is set like the other settings";
+const AGENT_HELP: &str = "its keys, and how it runs in the VM. The keys are the \
+                          account's (see Account), the rest is set like the other \
+                          settings";
 
 pub const SUBMENUS: &[Submenu] = &[
     Submenu {
@@ -585,7 +646,7 @@ pub struct Config {
     pub global_path: PathBuf,
     pub dir_path: PathBuf,
     pub state_path: PathBuf,
-    /// The config home, e.g. ~/.config/chbox: also where the secrets are.
+    /// The config home, e.g. ~/.config/chbox: also where the accounts are.
     pub home: PathBuf,
     pub global: BTreeMap<String, String>,
     /// The directory's own settings: what the menu edits and saves.
@@ -676,6 +737,24 @@ impl Config {
         }
     }
 
+    /// The directory of the account the directory uses; none for no keys.
+    pub fn key_dir(&self) -> Option<PathBuf> {
+        account_dir(&self.home, &self.effective("ACCOUNT").0)
+    }
+
+    /// The account must exist, or the VM would quietly boot without keys.
+    pub fn check_account(&self) -> Result<(), String> {
+        let account = self.effective("ACCOUNT").0;
+        match self.key_dir() {
+            Some(dir) if account != DEFAULT_ACCOUNT && !dir.is_dir() => Err(format!(
+                "there's no account {account} ({} doesn't exist): create it in the menu, \
+                 chbox -m",
+                dir.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Checks the settings that are fine alone but not together: a VM port
     /// forwarded both ways would have the guest relay forward to itself.
     pub fn check_combination(&self) -> Result<(), String> {
@@ -742,7 +821,11 @@ impl Config {
             " (not created yet)"
         };
         writeln!(out, "config:    {}{missing}", self.dir_path.display()).unwrap();
-        writeln!(out, "state:     {}\n", self.state_path.display()).unwrap();
+        writeln!(out, "state:     {}", self.state_path.display()).unwrap();
+        let keys = self
+            .key_dir()
+            .map_or("none".to_string(), |d| d.display().to_string());
+        writeln!(out, "keys:      {keys}\n").unwrap();
         for s in SETTINGS {
             let (value, source) = self.effective(s.key);
             let source = match source {
@@ -790,6 +873,51 @@ mod tests {
                 assert!(SUBMENUS.iter().any(|m| m.id == id), "{}", s.key);
             }
         }
+    }
+
+    #[test]
+    fn accounts_() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tmp_home("accounts");
+        for ok in ["work", "Private_2", "a-b"] {
+            assert!(Kind::Account.valid(ok), "{ok}");
+        }
+        for bad in ["", "-x", "a/b", "..", "a b", &"x".repeat(65)] {
+            assert!(!Kind::Account.valid(bad), "{bad}");
+        }
+        assert!(Kind::Account.valid("none") && !account_name("none"));
+        assert_eq!(account_dir(&home, "none"), None);
+        let default = home.join("accounts/default");
+        assert_eq!(account_dir(&home, "default"), Some(default.clone()));
+        let work = account_dir(&home, "work").unwrap();
+        assert_eq!(work, home.join("accounts/work"));
+
+        assert_eq!(accounts(&home), ["default"]);
+        CLAUDE_TOKEN.save(&work, "t").unwrap();
+        let mode = fs::metadata(&work).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        create_account(&home.join("accounts/abc")).unwrap();
+        fs::write(home.join("accounts/file"), "").unwrap();
+        assert_eq!(accounts(&home), ["default", "abc", "work"]);
+
+        // A directory's account must exist, except the default.
+        let dir = Path::new("/p");
+        let account = |v: &str| {
+            let v = v.to_string();
+            Config::load(dir, &home, move |k| {
+                (k == "CHBOX_ACCOUNT").then(|| v.clone())
+            })
+            .unwrap()
+        };
+        let c = account("work");
+        assert_eq!(c.key_dir(), Some(work));
+        assert!(c.check_account().is_ok());
+        assert!(account("gone").check_account().is_err());
+        assert!(account("none").check_account().is_ok());
+        let c = Config::load(dir, &home, |_| None).unwrap();
+        assert_eq!(c.key_dir(), Some(default.clone()));
+        assert!(c.check_account().is_ok());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

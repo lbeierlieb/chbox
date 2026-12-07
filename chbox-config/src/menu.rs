@@ -18,8 +18,9 @@ use ratatui::widgets::{
 use ratatui::{DefaultTerminal, Frame};
 
 use chbox_config::config::{
-    Config, Dir, Forward, Kind, SETTINGS, SUBMENUS, Secret, Setting, Source, Submenu,
-    check_forwards, join_forwards, parse_forwards,
+    Config, Dir, Forward, Kind, NO_ACCOUNT, SETTINGS, SUBMENUS, Secret, Setting, Source, Submenu,
+    account_dir, account_name, accounts, check_forwards, create_account, join_forwards,
+    parse_forwards,
 };
 use chbox_config::pci::{self, Device, Names, UsbDevice};
 
@@ -796,23 +797,34 @@ impl App {
             code,
             KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('r')
         );
+        let key_dir = self.cfg.key_dir();
         match self.selected() {
             Entry::Menu(menu) if open => self.open_menu(menu),
+            Entry::Secret(_) if (open || reset) && key_dir.is_none() => {
+                self.status = Some((
+                    "The account is none: choose one in the main list first".into(),
+                    Color::Red,
+                ));
+            }
             Entry::Secret(_) if open => {
                 self.mode = Mode::Edit(String::new());
                 self.status = None;
             }
             // Gone right away: the keys aren't part of the directory's settings.
             Entry::Secret(secret) if reset => {
-                let home = &self.cfg.home;
-                match secret.remove(home) {
+                let dir = key_dir.unwrap_or_default();
+                match secret.remove(&dir) {
                     Ok(()) => {
-                        let msg = format!("Removed {}", tilde(&secret.path(home)));
+                        let msg = format!("Removed {}", tilde(&secret.path(&dir)));
                         self.status = Some((msg, Color::Reset));
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => self.status = Some((format!("Could not remove it: {e}"), Color::Red)),
                 }
+            }
+            Entry::Setting(s) if s.kind == Kind::Account && code == KeyCode::Char('n') => {
+                self.mode = Mode::Edit(String::new());
+                self.status = None;
             }
             Entry::Setting(s) if open => self.open_setting(s),
             Entry::Setting(s) if reset => {
@@ -837,23 +849,39 @@ impl App {
         } else if matches!(s.kind, Kind::Forwards(_) | Kind::Devices) {
             self.open_sub(s);
         } else if let Kind::Choice(values) = s.kind {
-            // Moves on from what the directory has; back at the inherited
-            // value, the directory just inherits it again.
-            let inherited = self.cfg.inherited(s.key).0;
-            let now = self.cfg.dircfg.get(s.key).unwrap_or(&inherited);
-            let i = values.iter().position(|v| v == now).unwrap_or(0);
-            let next = values[(i + 1) % values.len()];
-            if next == inherited {
-                self.cfg.dircfg.remove(s.key);
-            } else {
-                self.cfg.dircfg.insert(s.key.to_string(), next.to_string());
-            }
-            self.dirty = true;
-            self.status = None;
+            let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+            self.cycle(s, &values);
+        } else if s.kind == Kind::Account {
+            let mut values = accounts(&self.cfg.home);
+            values.push(NO_ACCOUNT.into());
+            self.cycle(s, &values);
         } else {
             self.mode = Mode::Edit(self.cfg.dircfg.get(s.key).cloned().unwrap_or_default());
             self.status = None;
         }
+    }
+
+    /// Moves on from what the directory has to the next of `values`; back at
+    /// the inherited value, the directory just inherits it again.
+    fn cycle(&mut self, s: &'static Setting, values: &[String]) {
+        let inherited = self.cfg.inherited(s.key).0;
+        let now = self.cfg.dircfg.get(s.key).unwrap_or(&inherited);
+        let next = match values.iter().position(|v| v == now) {
+            Some(i) => &values[(i + 1) % values.len()],
+            None => &values[0],
+        };
+        self.set(s, next.clone());
+        self.status = None;
+    }
+
+    /// Sets the directory's value, or removes it if it's what's inherited.
+    fn set(&mut self, s: &'static Setting, value: String) {
+        if value == self.cfg.inherited(s.key).0 {
+            self.cfg.dircfg.remove(s.key);
+        } else {
+            self.cfg.dircfg.insert(s.key.to_string(), value);
+        }
+        self.dirty = true;
     }
 
     /// Keys that work on any row.
@@ -865,7 +893,8 @@ impl App {
             KeyCode::Char('c') => self.show_commands(),
             KeyCode::Char('b') => {
                 // Booting would fail on it; saving is still fine.
-                if let Err(e) = self.cfg.check_combination() {
+                let check = self.cfg.check_combination();
+                if let Err(e) = check.and_then(|()| self.cfg.check_account()) {
                     self.status = Some((format!("Can't boot: {e}"), Color::Red));
                 } else if self.save() {
                     return Some(Outcome::Boot);
@@ -897,19 +926,23 @@ impl App {
                 let typed = buf.clone();
                 let value = typed.trim().to_string();
                 let s = match entry {
+                    Entry::Setting(s) if s.kind == Kind::Account => {
+                        self.new_account(s, &value);
+                        return;
+                    }
                     Entry::Setting(s) => s,
                     // Saved right away; empty keeps what's there.
                     Entry::Secret(secret) => {
-                        let home = &self.cfg.home;
+                        let dir = self.cfg.key_dir().unwrap_or_default();
                         self.status = if value.is_empty() {
                             None
                         } else if value.contains(char::is_whitespace) {
                             let msg = "That's not a key: it has spaces in it".to_string();
                             Some((msg, Color::Red))
                         } else {
-                            Some(match secret.save(home, &value) {
+                            Some(match secret.save(&dir, &value) {
                                 Ok(()) => {
-                                    let msg = format!("Saved to {}", tilde(&secret.path(home)));
+                                    let msg = format!("Saved to {}", tilde(&secret.path(&dir)));
                                     (msg, Color::Green)
                                 }
                                 Err(e) => (format!("Could not save it: {e}"), Color::Red),
@@ -936,6 +969,38 @@ impl App {
         self.status = None;
     }
 
+    /// Creates the account typed in (right away, like the keys) and selects
+    /// it. Empty cancels; an existing account is just selected.
+    fn new_account(&mut self, s: &'static Setting, name: &str) {
+        self.mode = Mode::List;
+        self.status = None;
+        if name.is_empty() {
+            return;
+        }
+        if !account_name(name) {
+            self.status = Some((
+                format!("\"{name}\" can't name an account: use letters, digits, - and _"),
+                Color::Red,
+            ));
+            return;
+        }
+        let dir = account_dir(&self.cfg.home, name).unwrap_or_default();
+        let existed = dir.is_dir();
+        match create_account(&dir) {
+            Ok(()) => {
+                self.set(s, name.to_string());
+                if !existed {
+                    let msg = format!(
+                        "Created {}: add its keys in the agents' submenus",
+                        tilde(&dir)
+                    );
+                    self.status = Some((msg, Color::Green));
+                }
+            }
+            Err(e) => self.status = Some((format!("Could not create it: {e}"), Color::Red)),
+        }
+    }
+
     fn on_confirm_key(&mut self, code: KeyCode) -> Option<Outcome> {
         match code {
             KeyCode::Char('y' | 's') if self.save() => return Some(Outcome::Quit),
@@ -948,7 +1013,9 @@ impl App {
     fn source_text(&self, entry: Entry) -> Span<'static> {
         let s = match entry {
             Entry::Setting(s) => s,
-            Entry::Secret(_) => return "all directories".dim(),
+            Entry::Secret(_) => {
+                return format!("account {}", self.cfg.effective("ACCOUNT").0).dim();
+            }
             Entry::Menu(_) => return Span::raw(""),
         };
         match self.cfg.effective(s.key).1 {
@@ -966,16 +1033,20 @@ impl App {
             Mode::Edit(buf) if self.table.selected() == Some(index) => Some(buf),
             _ => None,
         };
+        let key_dir = self.cfg.key_dir();
+        let is_set = |secret: &Secret| key_dir.as_ref().is_some_and(|d| secret.is_set(d));
         let s = match entry {
+            Entry::Setting(s) if s.kind == Kind::Account && editing.is_some() => {
+                return editor(editing.unwrap(), "name of the new account".into());
+            }
             Entry::Setting(s) => s,
             // Not shown while typed.
             Entry::Secret(_) if editing.is_some() => {
                 let dots = "•".repeat(editing.unwrap().chars().count().min(max));
                 return editor(&dots, "paste it, empty keeps it as it is".into());
             }
-            Entry::Secret(secret) if secret.is_set(&self.cfg.home) => {
-                return Line::from("set".bold());
-            }
+            Entry::Secret(_) if key_dir.is_none() => return Line::from("no account".dim()),
+            Entry::Secret(secret) if is_set(secret) => return Line::from("set".bold()),
             Entry::Secret(_) => return Line::from("not set".dim()),
             Entry::Menu(menu) if menu.secrets.is_empty() => {
                 // The values of its settings, e.g. "Name <email>" for git.
@@ -1006,10 +1077,12 @@ impl App {
                 let set: Vec<&str> = menu
                     .secrets
                     .iter()
-                    .filter(|s| s.is_set(&self.cfg.home))
+                    .filter(|s| is_set(s))
                     .map(|s| s.short)
                     .collect();
-                return Line::from(if set.is_empty() {
+                return Line::from(if key_dir.is_none() {
+                    "no account ▸".dim()
+                } else if set.is_empty() {
                     "no key ▸".dim()
                 } else {
                     format!("{} ▸", set.join(", ")).dim()
@@ -1088,18 +1161,24 @@ impl App {
                     return Text::from(vec![Line::from(first + ".")]);
                 }
                 Entry::Secret(secret) => {
-                    let path = tilde(&secret.path(&self.cfg.home));
-                    let mut lines = vec![
-                        Line::from(format!("{}.", capitalized(secret.help))),
-                        Line::from(
-                            format!(
-                                "Kept in {path}, only readable by you, for every directory. \
-                                 Changes are saved right away."
-                            )
-                            .dim(),
-                        ),
-                    ];
-                    if secret.is_set(&self.cfg.home) {
+                    let mut lines = vec![Line::from(format!("{}.", capitalized(secret.help)))];
+                    let account = self.cfg.effective("ACCOUNT").0;
+                    let Some(dir) = self.cfg.key_dir() else {
+                        lines.push(Line::from(
+                            "This directory's account is none: the VM gets no keys.".yellow(),
+                        ));
+                        return Text::from(lines);
+                    };
+                    let path = tilde(&secret.path(&dir));
+                    lines.push(Line::from(
+                        format!(
+                            "Part of the account {account}, for every directory using it: \
+                             kept in {path}, only readable by you. Changes are saved right \
+                             away."
+                        )
+                        .dim(),
+                    ));
+                    if secret.is_set(&dir) {
                         lines.push(Line::from("⌫ removes it.".dim()));
                     }
                     return Text::from(lines);
@@ -1128,6 +1207,17 @@ impl App {
             _ => None,
         };
         lines.extend(note.map(|n| Line::from(n.dim())));
+        if s.kind == Kind::Account {
+            let list = accounts(&self.cfg.home).join(", ");
+            lines.push(Line::from(
+                format!(
+                    "Accounts: {list}. ⏎ switches, n creates a new one. Delete one with \
+                     rm -r {}/<name>.",
+                    tilde(&self.cfg.home.join("accounts"))
+                )
+                .dim(),
+            ));
+        }
         if s.kind == Kind::Devices && !self.iommu {
             lines.push(Line::from(
                 "Unavailable: this host has no IOMMU enabled (VT-d or AMD-Vi in the \
