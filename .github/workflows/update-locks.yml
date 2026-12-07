@@ -1,0 +1,92 @@
+# Every other day: updates flake.lock and Cargo.lock, tests the result, and
+# pushes it to main if the tests pass. A failed update goes to the branch
+# update-locks-failed instead, to reproduce with `nix flake check` there.
+#
+# The runner can't run the NixOS integration test (it would need KVM nested
+# two levels deep), so this runs chbox-test directly on the runner: no PCI
+# passthrough, and nested KVM in chbox's VM only where the runner has it.
+name: Update locks
+
+on:
+  schedule:
+    - cron: "0 4 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-locks
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make KVM and user namespaces available
+        run: |
+          # /dev/kvm exists but is root's.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # Ubuntu's AppArmor keeps unprivileged users out of user namespaces,
+          # which bubblewrap and pasta need.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+
+      - name: Update the locks
+        id: update
+        run: |
+          nix flake update 2>&1 | tee "$RUNNER_TEMP/flake.log"
+          nix shell --inputs-from . nixpkgs#cargo -c \
+            cargo update --manifest-path chbox-config/Cargo.toml 2>&1 \
+            | tee "$RUNNER_TEMP/cargo.log"
+          if git diff --quiet; then
+            echo "Nothing to update."
+            echo changed= >> "$GITHUB_OUTPUT"
+          else
+            echo changed=1 >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit
+        if: steps.update.outputs.changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          {
+            echo "Update flake.lock and Cargo.lock"
+            echo
+            grep -E "^(• Updated input|    '|  → )" "$RUNNER_TEMP/flake.log" || true
+            grep -E '^ +(Updating|Adding|Removing|Downgrading) ' "$RUNNER_TEMP/cargo.log" \
+              | sed 's/^ *//' || true
+          } > "$RUNNER_TEMP/message"
+          git commit -a -F "$RUNNER_TEMP/message"
+          git show --stat
+
+      - name: Build chbox-config (unit tests, clippy)
+        if: steps.update.outputs.changed
+        run: nix build -L .#checks.x86_64-linux.chbox-config
+
+      - name: Test chbox
+        if: steps.update.outputs.changed
+        run: |
+          nested=--no-nested
+          if grep -qx '[Y1]' /sys/module/kvm_{intel,amd}/parameters/nested 2>/dev/null; then
+            nested=
+          fi
+          nix run -L .#chbox-test -- $nested
+
+      - name: Push to main
+        if: steps.update.outputs.changed
+        run: git push origin HEAD:main
+
+      - name: Keep the failed update
+        if: failure() && steps.update.outputs.changed
+        run: git push --force origin HEAD:update-locks-failed
