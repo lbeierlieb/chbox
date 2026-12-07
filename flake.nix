@@ -45,16 +45,22 @@
           nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.clippy ];
           postCheck = "cargo clippy --offline --all-targets -- -D warnings";
         });
-        # Boots chbox in a VM: needs KVM with nested virtualization.
+        # chbox-test in a VM, with nested KVM and PCI passthrough: needs KVM
+        # with nested virtualization.
         integration = import ./test.nix {
           inherit pkgs;
-          chbox = self.packages.${system}.default;
-          guestPkgs = guest.pkgs;
+          inherit (self.packages.${system}) chbox-test;
         };
       };
 
       packages.${system} = {
         inherit chbox-config chbox-vfio;
+        # Tests chbox on this host: `nix run .#chbox-test -- --help`.
+        chbox-test = import ./chbox-test.nix {
+          inherit pkgs;
+          chbox = self.packages.${system}.default;
+          guestPkgs = guest.pkgs;
+        };
         default = pkgs.writeShellApplication {
           name = "chbox";
           runtimeInputs =
