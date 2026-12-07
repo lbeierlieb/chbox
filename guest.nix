@@ -21,10 +21,67 @@ let
   );
   # What the agents should know about this VM, as their user-level
   # instructions (CLAUDE.md for Claude, AGENTS.md for Codex and opencode).
-  sandboxNote = pkgs.writeText "chbox.md" ''
+  # Written at login: the port forwards and PCI devices are per launch.
+  sandboxNote = pkgs.writeShellScript "chbox-note" ''
+    setting() { sed -n "s/^$1=//p" /run/chbox/settings; }
+    cat <<'EOF'
     # Running in chbox
 
-    You run in a chbox VM, sandboxed from the host.
+    You run in a chbox VM, sandboxed from the host. The user works on the host.
+
+    ## The project directory
+    - It's shared from the host at the same path; your files there are the user's
+      on the host.
+    - `.git/hooks`, `.git/config` (and what it includes, `core.hooksPath`,
+      submodules' hooks and config) are read-only, even for root: the host's git
+      would run code from them. `git config` writes and installing hooks fail;
+      ask the user to do them on the host. Commits, branches etc. work.
+
+    ## What persists
+    Only the project directory and the agents' state (/var/lib/chbox: logins,
+    sessions, settings, memory) survive `vm-poweroff`. The rest of the VM, your
+    home directory and /tmp included, is in RAM and gone after it: put what
+    should last in the project directory, and get tools with `nix shell` or
+    `nix run` instead of installing them.
+
+    ## The host and the network
+    - You have none of the user's credentials: no SSH keys, no GitHub (`gh`)
+      login, no cloud logins. Git over SSH fails ("Host key verification
+      failed"); public HTTPS fetches work. Leave pushing, PRs and anything that
+      needs the user's accounts to the user, or ask them to run it.
+    - The internet is reachable; the host, its LAN and other private addresses
+      are not, except through the port forwards below.
+    EOF
+    to_vm=$(setting FORWARD_TO_VM) to_host=$(setting FORWARD_TO_HOST)
+    if [ -z "$to_vm$to_host" ]; then
+      echo "- No port forwards are set. The user can add them in chbox's settings"
+      echo "  (FORWARD_TO_VM, FORWARD_TO_HOST), for the next boot."
+    else
+      echo "- Port forwards (changes take effect on the next boot):"
+      for f in $to_vm; do
+        addr=''${f%%/*} ports=''${f#*/}
+        echo "  - port ''${ports%%:*} on the host ($addr) goes to localhost:''${ports##*:} here:"
+        echo "    listen on 127.0.0.1:''${ports##*:} (or 0.0.0.0)"
+      done
+      for f in $to_host; do
+        ports=''${f#*/}
+        echo "  - localhost:''${ports##*:} here goes to the host's localhost:''${ports%%:*}"
+      done
+    fi
+    if [ -s /run/chbox/pci-devices ]; then
+      echo
+      echo "## PCI devices from the host"
+      echo "Passed through with vfio-pci (the host can't use them while the VM runs):"
+      while IFS=$'\t' read -r host_addr ids class name; do
+        here=
+        for dev in /sys/bus/pci/devices/*; do
+          [ "$(< "$dev/vendor"):$(< "$dev/device")" = "0x''${ids%:*}:0x''${ids#*:}" ] \
+            && here+=" ''${dev##*/}"
+        done
+        echo "- $name ($class, $ids), host address $host_addr, here at''${here:- an unknown address}"
+      done < /run/chbox/pci-devices
+    fi
+    cat <<'EOF'
 
     ## Nix
     - This VM has no Nix store of its own: /nix/store is the host's (read-only) and
@@ -44,6 +101,13 @@ let
       impractical for tests that use virtualisation themselves.
     - Don't collect garbage (`nix-collect-garbage`, `nix store gc`, `nix-store
       --delete`): it would delete unused paths from the host's store.
+    - Never search the whole filesystem (`find /` and the like): /nix/store is
+      shared from the host over virtiofs, and walking it exhausts the host's file
+      descriptors. Every program then fails with "cannot open shared object file:
+      Error 23". To recover, push the inode cache out with memory pressure from
+      bash alone (`s=x; for ((i=0;i<30;i++)); do s=$s$s; done; unset s`, about
+      1 GB), then `sudo sh -c 'echo 2 > /proc/sys/vm/drop_caches'`.
+    EOF
   '';
 
   # The agents, with the keys from the menu (in /run/chbox) in their own
@@ -272,7 +336,7 @@ in
       ln -sfn /var/lib/chbox/opencode/state ~/.local/state/opencode
       note() { # SETTING FILE
         if [ "$(setting "$1")" = on ]; then
-          install -m 600 ${sandboxNote} "$2"
+          (umask 077; ${sandboxNote} > "$2")
         else
           rm -f "$2"
         fi

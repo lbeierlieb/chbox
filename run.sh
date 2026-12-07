@@ -402,6 +402,8 @@ for key in claude-token anthropic-api-key openai-api-key; do
   (umask 077; cp "$keydir/$key" "$rundir/guest/$key")
 done
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
+# The PCI devices' names, for the agents' sandbox note.
+chbox-config pci-info "${pci_devices[@]}" > "$rundir/guest/pci-devices"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.
 for f in "${forward_to_vm[@]}"; do

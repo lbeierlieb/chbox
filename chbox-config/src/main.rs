@@ -92,6 +92,22 @@ fn run() -> Result<ExitCode, String> {
                 println!("{}={value}", s.key);
             }
         }
+        // For the guest's sandbox note: per device, ADDR, VENDOR:DEVICE, class
+        // and name, tab-separated.
+        ["pci-info", addrs @ ..] => {
+            let all = pci::devices(Path::new("/sys"));
+            let names = pci::Names::pci();
+            for d in all.iter().filter(|d| addrs.contains(&d.addr.as_str())) {
+                println!(
+                    "{}\t{:04x}:{:04x}\t{}\t{}",
+                    d.addr,
+                    d.vendor,
+                    d.device,
+                    names.class(d),
+                    names.name(d)
+                );
+            }
+        }
         // Exits 0 to boot, EXIT_QUIT to quit. With --first-run, only shows
         // the menu if the directory has no config yet and there's a terminal.
         ["menu", rest @ ..] if rest.is_empty() || rest == ["--first-run"] => {
@@ -109,7 +125,7 @@ fn run() -> Result<ExitCode, String> {
             });
         }
         _ => {
-            eprintln!("usage: chbox-config help|path|state-path|show|resolve|menu [--first-run]");
+            eprintln!("usage: chbox-config help|path|state-path|show|resolve|pci-info ADDR...|menu [--first-run]");
             return Ok(ExitCode::from(2));
         }
     }
