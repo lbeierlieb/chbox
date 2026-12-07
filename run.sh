@@ -394,26 +394,13 @@ keydir=
 if [ "${cfg[ACCOUNT]}" != none ]; then
   keydir=${XDG_CONFIG_HOME:-$HOME/.config}/chbox/accounts/${cfg[ACCOUNT]}
 fi
-read_key() {
-  [ -n "$keydir" ] && [ -s "$keydir/$1" ] || return 0
-  if [ -n "$(find "$keydir/$1" -perm /077)" ]; then
-    echo "chbox: warning: $keydir/$1 is accessible by other users, chmod 600 it" >&2
+for key in claude-token anthropic-api-key openai-api-key; do
+  [ -n "$keydir" ] && [ -s "$keydir/$key" ] || continue
+  if [ -n "$(find "$keydir/$key" -perm /077)" ]; then
+    echo "chbox: warning: $keydir/$key is accessible by other users, chmod 600 it" >&2
   fi
-  cat "$keydir/$1"
-}
-for key in anthropic-api-key openai-api-key; do
-  value=$(read_key "$key")
-  [ -z "$value" ] || (umask 077; printf '%s\n' "$value" > "$rundir/guest/$key")
+  (umask 077; cp "$keydir/$key" "$rundir/guest/$key")
 done
-token=$(read_key claude-token)
-# A token from the environment, if the account has nothing for Claude.
-# Without either, Claude asks to log in in the VM, once per directory.
-if [ -z "$token" ] && [ -n "$keydir" ] && [ ! -s "$rundir/guest/anthropic-api-key" ]; then
-  token=${CLAUDE_CODE_OAUTH_TOKEN-}
-fi
-if [ -n "$token" ]; then
-  (umask 077; printf '%s\n' "$token" > "$rundir/guest/claude-token")
-fi
 printf '%s\n' "$PWD" > "$rundir/guest/repo-path"
 # For the guest's relays: the VM ports vsock connections go to, and per
 # forward to the host, the VM port to listen on and the host port.
